@@ -221,14 +221,6 @@ INSERT INTO requests (title, description, status, priority, requested_by, assign
   ('Security Update', 'Apply latest security patches to all servers', 'completed', 'critical', 1, 1)
 ON CONFLICT DO NOTHING;
 
--- Insert sample notification channels
-INSERT INTO notification_channels (name, type, description, is_active, configuration, created_by) VALUES
-  ('Production Slack Alerts', 'slack', 'Slack webhook for production environment alerts', true, '{"url": "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX", "channel": "#production-alerts"}', 1),
-  ('Admin Gmail Notifications', 'email', 'Gmail notifications for system administrators', true, '{"email": "admin@devops.com", "smtp_server": "smtp.gmail.com", "smtp_port": 587}', 1),
-  ('DevOps Team Outlook', 'email', 'Outlook notifications for DevOps team', true, '{"email": "devops@company.com", "smtp_server": "smtp.office365.com", "smtp_port": 587}', 1),
-  ('Critical Alerts Webhook', 'webhook', 'Custom webhook for critical system alerts', true, '{"url": "https://api.company.com/webhooks/alerts", "method": "POST", "headers": {"Authorization": "Bearer token123"}}', 1),
-  ('Development Team Email', 'email', 'General email notifications for development team', false, '{"email": "dev-team@company.com", "smtp_server": "mail.company.com", "smtp_port": 25}', 1)
-ON CONFLICT DO NOTHING;
 
 -- Insert sample job notification channel relationships
 INSERT INTO job_notification_channels (job_id, notification_channel_id, event_types) 
