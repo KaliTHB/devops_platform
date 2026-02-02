@@ -1,0 +1,24 @@
+Manifest-Version: 1.0
+Main-Class: com.thb.devops.THBDevOpsAgent
+Created-By: THB DevOps Platform
+Implementation-Title: THB DevOps Agent
+Implementation-Version: {{VERSION}}
+Implementation-Vendor: THB DevOps Platform
+Specification-Title: THB DevOps Agent
+Specification-Version: {{VERSION}}
+Specification-Vendor: THB DevOps Platform
+Multi-Release: false
+
+Name: metadata
+Agent-UUID: {{AGENT_UUID}}
+Agent-Name: {{AGENT_NAME}}
+Client-ID: {{CLIENT_ID}}
+Server-URL: {{SERVER_URL}}
+Build-Time: {{BUILD_TIME}}
+Build-System: enhanced-template-system
+Environments: {{ENVIRONMENTS}}
+Package: com.thb.devops
+
+URL-Construction: dynamic-from-base
+Platform-Independent: true
+Java-Version: 8+

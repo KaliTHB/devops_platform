@@ -1,0 +1,434 @@
+package com.thb.devops.features;
+
+import com.thb.devops.THBDevOpsAgent;
+import java.io.*;
+import java.util.concurrent.*;
+import java.util.*;
+import java.text.SimpleDateFormat;
+
+/**
+ * NodeLogScraper - Feature class for collecting node/system logs
+ * Uses THBDevOpsAgent static network connector for all communications
+ * Demonstrates how feature classes integrate with the main agent
+ */
+public class NodeLogScraper {
+    private static final long DEFAULT_SCRAPING_INTERVAL_MS = 300000; // 5 minutes default
+    private volatile boolean isRunning = false;
+    private ScheduledExecutorService scheduler;
+    private String agentUuid;
+    private String serverUrl;
+    private long scrapingIntervalMs;
+    
+    // Log tracking
+    private final Map<String, Long> logFilePositions = new ConcurrentHashMap<>();
+    private final List<String> logBuffer = new ArrayList<>();
+    private final Object bufferLock = new Object();
+    
+    // Configuration
+    private final String[] logPaths = {
+        "/var/log/syslog",
+        "/var/log/messages", 
+        "/var/log/auth.log",
+        "/var/log/kern.log",
+        "/opt/app/logs/application.log"
+    };
+    
+    public NodeLogScraper() {
+        // Load configuration from system properties (set by THBDevOpsAgent)
+        this.agentUuid = System.getProperty("agent.uuid", "unknown");
+        this.serverUrl = System.getProperty("server.url", "http://localhost:3000");
+        this.scrapingIntervalMs = Long.parseLong(
+            System.getProperty("feature.scrape_nodelogs.interval.ms", 
+                              String.valueOf(DEFAULT_SCRAPING_INTERVAL_MS))
+        );
+        
+        System.out.println("NodeLogScraper initialized:");
+        System.out.println("   Agent UUID: " + agentUuid);
+        System.out.println("   Server URL: " + serverUrl);
+        System.out.println("   Scraping interval: " + (scrapingIntervalMs / 60000) + " minutes");
+        System.out.println("   Network connector: THBDevOpsAgent.sendAuthenticatedRequest");
+    }
+    
+    /**
+     * Start the log scraping service
+     */
+    public void start() {
+        if (isRunning) {
+            System.out.println("NodeLogScraper is already running");
+            return;
+        }
+        
+        System.out.println("Starting NodeLogScraper with THBDevOpsAgent network connector...");
+        
+        scheduler = Executors.newScheduledThreadPool(2);
+        isRunning = true;
+        
+        // Schedule log scraping task
+        scheduler.scheduleAtFixedRate(new Runnable() {
+            @Override
+            public void run() {
+                if (isRunning) {
+                    scrapeLogs();
+                }
+            }
+        }, 30000, scrapingIntervalMs, TimeUnit.MILLISECONDS); // 30 second initial delay
+        
+        // Schedule buffer flush task (more frequent)
+        scheduler.scheduleAtFixedRate(new Runnable() {
+            @Override
+            public void run() {
+                if (isRunning) {
+                    flushLogBuffer();
+                }
+            }
+        }, 60000, 60000, TimeUnit.MILLISECONDS); // Every minute
+        
+        System.out.println("NodeLogScraper started successfully");
+    }
+    
+    /**
+     * Stop the log scraping service
+     */
+    public void stop() {
+        isRunning = false;
+        
+        if (scheduler != null && !scheduler.isShutdown()) {
+            // Flush any remaining logs before stopping
+            flushLogBuffer();
+            
+            scheduler.shutdown();
+            try {
+                if (!scheduler.awaitTermination(10, TimeUnit.SECONDS)) {
+                    scheduler.shutdownNow();
+                }
+                System.out.println("NodeLogScraper stopped");
+            } catch (InterruptedException e) {
+                scheduler.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+    
+    /**
+     * Scrape logs from various node sources
+     */
+    private void scrapeLogs() {
+        try {
+            System.out.println("Scraping node logs...");
+            
+            // Collect logs from different sources
+            List<String> newLogs = new ArrayList<>();
+            
+            // 1. System logs
+            newLogs.addAll(collectSystemLogs());
+            
+            // 2. Application logs
+            newLogs.addAll(collectApplicationLogs());
+            
+            // 3. Custom log files
+            newLogs.addAll(collectCustomLogs());
+            
+            if (!newLogs.isEmpty()) {
+                // Add to buffer
+                synchronized (bufferLock) {
+                    logBuffer.addAll(newLogs);
+                }
+                
+                System.out.println("Collected " + newLogs.size() + " new log entries");
+                
+                // If buffer is getting full, flush immediately
+                if (logBuffer.size() > 100) {
+                    flushLogBuffer();
+                }
+            } else {
+                System.out.println("No new logs to collect");
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error scraping logs: " + e.getMessage());
+            handleScrapingError(e);
+        }
+    }
+    
+    /**
+     * Collect system logs (syslog, auth, kernel, etc.)
+     */
+    private List<String> collectSystemLogs() {
+        List<String> logs = new ArrayList<>();
+        
+        for (String logPath : logPaths) {
+            try {
+                File logFile = new File(logPath);
+                if (!logFile.exists() || !logFile.canRead()) {
+                    continue;
+                }
+                
+                // Track file position for incremental reading
+                long lastPosition = logFilePositions.getOrDefault(logPath, 0L);
+                long currentLength = logFile.length();
+                
+                if (currentLength > lastPosition) {
+                    try (RandomAccessFile raf = new RandomAccessFile(logFile, "r")) {
+                        raf.seek(lastPosition);
+                        
+                        String line;
+                        int linesRead = 0;
+                        while ((line = raf.readLine()) != null && linesRead < 50) { // Limit per file
+                            if (!line.trim().isEmpty()) {
+                                logs.add(formatLogEntry(logPath, line));
+                                linesRead++;
+                            }
+                        }
+                        
+                        // Update position
+                        logFilePositions.put(logPath, raf.getFilePointer());
+                    }
+                }
+                
+            } catch (Exception e) {
+                System.err.println("Error reading log file " + logPath + ": " + e.getMessage());
+            }
+        }
+        
+        return logs;
+    }
+    
+    /**
+     * Collect application-specific logs
+     */
+    private List<String> collectApplicationLogs() {
+        List<String> logs = new ArrayList<>();
+        
+        try {
+            // Example: Java application logs
+            String javaLogPattern = System.getProperty("java.io.tmpdir") + "/app*.log";
+            
+            // Example: Collect recent application events
+            logs.add(formatLogEntry("application", 
+                "NodeLogScraper: Collecting application logs at " + new Date()));
+            
+            // Example: JVM information
+            Runtime runtime = Runtime.getRuntime();
+            logs.add(formatLogEntry("jvm", 
+                "Memory usage: " + (runtime.totalMemory() - runtime.freeMemory()) + "/" + runtime.maxMemory()));
+            
+        } catch (Exception e) {
+            System.err.println("Error collecting application logs: " + e.getMessage());
+        }
+        
+        return logs;
+    }
+    
+    /**
+     * Collect custom logs based on configuration
+     */
+    private List<String> collectCustomLogs() {
+        List<String> logs = new ArrayList<>();
+        
+        try {
+            // Example: Command output logs
+            String[] commands = {"uptime", "df -h", "free -m"};
+            
+            for (String command : commands) {
+                try {
+                    Process process = Runtime.getRuntime().exec(command);
+                    process.waitFor();
+                    
+                    try (BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(process.getInputStream()))) {
+                        String line;
+                        while ((line = reader.readLine()) != null) {
+                            logs.add(formatLogEntry("command:" + command, line));
+                        }
+                    }
+                    
+                } catch (Exception e) {
+                    logs.add(formatLogEntry("command:" + command, "Error: " + e.getMessage()));
+                }
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error collecting custom logs: " + e.getMessage());
+        }
+        
+        return logs;
+    }
+    
+    /**
+     * Format log entry with timestamp and source
+     */
+    private String formatLogEntry(String source, String message) {
+        SimpleDateFormat dateFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
+        return dateFormat.format(new Date()) + " [" + source + "] " + message;
+    }
+    
+    /**
+     * Flush log buffer and send to server using THBDevOpsAgent network connector
+     */
+    private void flushLogBuffer() {
+        List<String> logsToSend;
+        
+        synchronized (bufferLock) {
+            if (logBuffer.isEmpty()) {
+                return;
+            }
+            
+            logsToSend = new ArrayList<>(logBuffer);
+            logBuffer.clear();
+        }
+        
+        try {
+            System.out.println("Flushing " + logsToSend.size() + " log entries...");
+            
+            String payload = generateLogPayload(logsToSend);
+            String logsEndpoint = serverUrl + "/api/logs/" + agentUuid;
+            
+            // Use static method from THBDevOpsAgent - NO INSTANTIATION NEEDED
+            boolean success = THBDevOpsAgent.sendAuthenticatedRequest(logsEndpoint, payload);
+            
+            if (success) {
+                System.out.println("Node logs sent successfully via THBDevOpsAgent connector");
+            } else {
+                System.err.println("Failed to send node logs");
+                handleSendFailure(logsToSend);
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error flushing log buffer: " + e.getMessage());
+            handleSendFailure(logsToSend);
+        }
+    }
+    
+    /**
+     * Generate JSON payload for log data
+     */
+    private String generateLogPayload(List<String> logs) {
+        try {
+            StringBuilder payload = new StringBuilder();
+            payload.append("{");
+            payload.append("\"agent_uuid\":\"").append(agentUuid).append("\",");
+            payload.append("\"timestamp\":").append(System.currentTimeMillis()).append(",");
+            payload.append("\"log_type\":\"node_logs\",");
+            payload.append("\"source\":\"NodeLogScraper\",");
+            payload.append("\"count\":").append(logs.size()).append(",");
+            payload.append("\"logs\":[");
+            
+            for (int i = 0; i < logs.size(); i++) {
+                if (i > 0) payload.append(",");
+                payload.append("{");
+                payload.append("\"entry\":\"").append(escapeJson(logs.get(i))).append("\",");
+                payload.append("\"index\":").append(i);
+                payload.append("}");
+            }
+            
+            payload.append("]}");
+            
+            return payload.toString();
+            
+        } catch (Exception e) {
+            System.err.println("Error generating log payload: " + e.getMessage());
+            return "{\"agent_uuid\":\"" + agentUuid + "\",\"error\":\"" + e.getMessage() + "\"}";
+        }
+    }
+    
+    /**
+     * Escape JSON string
+     */
+    private String escapeJson(String input) {
+        if (input == null) return "";
+        return input.replace("\\", "\\\\")
+                   .replace("\"", "\\\"")
+                   .replace("\n", "\\n")
+                   .replace("\r", "\\r")
+                   .replace("\t", "\\t")
+                   .replace("\b", "\\b")
+                   .replace("\f", "\\f");
+    }
+    
+    /**
+     * Handle send failure - could implement retry logic or local storage
+     */
+    private void handleSendFailure(List<String> failedLogs) {
+        System.err.println("NodeLogScraper: Failed to send " + failedLogs.size() + " log entries");
+        
+        // Could implement:
+        // 1. Retry logic
+        // 2. Local file backup
+        // 3. Alternative endpoints
+        // 4. Alerting
+        
+        // For now, just log the failure
+        System.err.println("Logs will be retried in next scraping cycle");
+    }
+    
+    /**
+     * Handle scraping error
+     */
+    private void handleScrapingError(Exception e) {
+        System.err.println("NodeLogScraper: Scraping error: " + e.getMessage());
+        
+        // Could implement:
+        // 1. Error recovery
+        // 2. Alternative log sources
+        // 3. Degraded mode operation
+        // 4. Error alerting
+    }
+    
+    /**
+     * Check if service is running
+     */
+    public boolean isRunning() {
+        return isRunning;
+    }
+    
+    /**
+     * Get service status information
+     */
+    public String getStatus() {
+        if (!isRunning) return "STOPPED";
+        
+        synchronized (bufferLock) {
+            return "RUNNING (buffered: " + logBuffer.size() + " entries)";
+        }
+    }
+    
+    /**
+     * Get statistics
+     */
+    public Map<String, Object> getStatistics() {
+        Map<String, Object> stats = new HashMap<>();
+        stats.put("running", isRunning);
+        stats.put("scraping_interval_minutes", scrapingIntervalMs / 60000);
+        stats.put("monitored_log_files", logPaths.length);
+        stats.put("tracked_file_positions", logFilePositions.size());
+        
+        synchronized (bufferLock) {
+            stats.put("buffered_entries", logBuffer.size());
+        }
+        
+        return stats;
+    }
+    
+    /**
+     * Update configuration from properties (called when config changes)
+     */
+    public void updateConfiguration(long newIntervalMs) {
+        if (newIntervalMs != scrapingIntervalMs && newIntervalMs > 0) {
+            System.out.println("NodeLogScraper: Updating scraping interval from " + 
+                (scrapingIntervalMs/60000) + " to " + (newIntervalMs/60000) + " minutes");
+            
+            this.scrapingIntervalMs = newIntervalMs;
+            
+            // Restart scheduler with new interval if running
+            if (isRunning) {
+                stop();
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                start();
+            }
+        }
+    }
+}

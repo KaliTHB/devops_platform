@@ -1,0 +1,642 @@
+package com.thb.devops;
+
+import java.io.*;
+import java.net.*;
+import java.util.concurrent.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.regex.Pattern;
+import java.util.regex.Matcher;
+import java.util.*;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryMXBean;
+import java.lang.management.OperatingSystemMXBean;
+import java.lang.management.RuntimeMXBean;
+
+/**
+ * HeartbeatService using THBDevOpsAgent connection methods
+ * Handles heartbeat, metrics, and logs communication with the server
+ * Enhanced with comprehensive system monitoring capabilities (Java 8 Compatible)
+ */
+public class HeartbeatService {
+    private static final long HEARTBEAT_INTERVAL_MS = 900000; // 15 minutes
+    private static final long METRICS_INTERVAL_MS = 1800000;  // 30 minutes  
+    private static final long LOGS_INTERVAL_MS = 600000;      // 10 minutes
+    
+    // Instance fields
+    private final String agentuuid;
+    private final String agentname;
+    private final String clientuuid;
+    private final String authToken;
+    private final String heartbeatUrl;
+    private final String metricsUrl;
+    private final String logsUrl;
+    
+    private ScheduledExecutorService scheduler;
+    private volatile boolean isRunning = false;
+    private long lastHeartbeatSuccess = 0;
+    private long lastMetricsSuccess = 0;
+    private long lastLogsSuccess = 0;
+    private int consecutiveFailures = 0;
+    
+    // System monitoring beans - Java 8 compatible
+    private MemoryMXBean memoryBean;
+    private OperatingSystemMXBean osBean;
+    private RuntimeMXBean runtimeBean;
+    private Map<String, Object> systemInfo;
+    private Map<String, Object> rawData;
+    
+    // System metrics cache
+    private String hostname;
+    private String clientIp;
+    private String javaVersion;
+    private String osName;
+    private String osVersion;
+    private int cpuCores;
+    private long startTime;
+    
+    // Pattern matchers for server responses
+    private static final Pattern INTERVAL_PATTERN = Pattern.compile("\"([^\"]+)_interval\":\\s*(\\d+)");
+    private static final Pattern JSON_STRING_PATTERN = Pattern.compile("\"([^\"]+)\"");
+    private static final Pattern CONFIG_UPDATE_PATTERN = Pattern.compile("\"config_update\":\\s*true");
+    
+    /**
+     * Constructor - uses THBDevOpsAgent for connection management
+     */
+    public HeartbeatService(String agentuuid, String agentname, String clientuuid, String authToken,
+                           String heartbeatUrl, String metricsUrl, String logsUrl) {
+        
+        // Validate inputs
+        if (agentuuid == null || agentuuid.trim().isEmpty()) {
+            throw new IllegalArgumentException("agentuuid cannot be null or empty");
+        }
+        if (authToken == null || authToken.trim().isEmpty()) {
+            throw new IllegalArgumentException("authToken cannot be null or empty");
+        }
+        if (heartbeatUrl == null || heartbeatUrl.trim().isEmpty()) {
+            throw new IllegalArgumentException("heartbeatUrl cannot be null or empty");
+        }
+        
+        this.agentuuid = agentuuid.trim();
+        this.agentname = agentname != null ? agentname.trim() : "THB-Agent-" + agentuuid.substring(0, 8);
+        this.clientuuid = clientuuid != null ? clientuuid.trim() : "default-client";
+        this.authToken = authToken.trim();
+        this.heartbeatUrl = heartbeatUrl.trim();
+        this.metricsUrl = metricsUrl != null ? metricsUrl.trim() : heartbeatUrl.replace("/heartbeat/", "/metrics/");
+        this.logsUrl = logsUrl != null ? logsUrl.trim() : heartbeatUrl.replace("/heartbeat/", "/logs/");
+        
+        // Initialize system monitoring
+        initializeSystemMonitoring();
+        
+        System.out.println("HeartbeatService initialized with THBDevOpsAgent connection management");
+        System.out.println("   Agent: " + this.agentname + " (" + this.agentuuid + ")");
+        System.out.println("   Heartbeat URL: " + this.heartbeatUrl);
+        System.out.println("   Metrics URL: " + this.metricsUrl);
+        System.out.println("   Logs URL: " + this.logsUrl);
+        System.out.println("   Auth Token: " + this.authToken.substring(0, Math.min(8, this.authToken.length())) + "...");
+    }
+    
+    /**
+     * Initialize system monitoring components - Java 8 compatible
+     */
+    private void initializeSystemMonitoring() {
+        try {
+            this.memoryBean = ManagementFactory.getMemoryMXBean();
+            this.osBean = ManagementFactory.getOperatingSystemMXBean();
+            this.runtimeBean = ManagementFactory.getRuntimeMXBean();
+            this.systemInfo = new HashMap<>();
+            this.rawData = new HashMap<>();
+            this.startTime = System.currentTimeMillis();
+            
+            // Collect basic system info
+            this.hostname = InetAddress.getLocalHost().getHostName();
+            this.clientIp = InetAddress.getLocalHost().getHostAddress();
+            this.javaVersion = System.getProperty("java.version");
+            this.osName = System.getProperty("os.name");
+            this.osVersion = System.getProperty("os.version");
+            this.cpuCores = Runtime.getRuntime().availableProcessors();
+            
+            System.out.println("System monitoring initialized successfully (Java 8 compatible mode)");
+        } catch (Exception e) {
+            System.err.println("Failed to initialize system monitoring: " + e.getMessage());
+            e.printStackTrace();
+        }
+    }
+    
+    /**
+     * Start the heartbeat service with scheduled tasks
+     */
+    public void start() {
+        if (isRunning) {
+            System.out.println("HeartbeatService is already running");
+            return;
+        }
+        
+        System.out.println("Starting HeartbeatService with intervals:");
+        System.out.println("   Heartbeat: " + (HEARTBEAT_INTERVAL_MS / 60000) + " minutes");
+        System.out.println("   Metrics: " + (METRICS_INTERVAL_MS / 60000) + " minutes");
+        System.out.println("   Logs: " + (LOGS_INTERVAL_MS / 60000) + " minutes");
+        
+        scheduler = Executors.newScheduledThreadPool(3);
+        isRunning = true;
+        
+        // Schedule heartbeat task
+        scheduler.scheduleAtFixedRate(new Runnable() {
+            @Override
+            public void run() {
+                if (isRunning) {
+                    sendHeartbeat();
+                }
+            }
+        }, 0, HEARTBEAT_INTERVAL_MS, TimeUnit.MILLISECONDS);
+        
+        // Schedule metrics collection task  
+        scheduler.scheduleAtFixedRate(new Runnable() {
+            @Override
+            public void run() {
+                if (isRunning) {
+                    sendMetrics();
+                }
+            }
+        }, 60000, METRICS_INTERVAL_MS, TimeUnit.MILLISECONDS); // 1 minute delay
+        
+        // Schedule logs collection task
+        scheduler.scheduleAtFixedRate(new Runnable() {
+            @Override
+            public void run() {
+                if (isRunning) {
+                    sendLogs();
+                }
+            }
+        }, 30000, LOGS_INTERVAL_MS, TimeUnit.MILLISECONDS); // 30 second delay
+        
+        System.out.println("HeartbeatService started successfully");
+    }
+    
+    /**
+     * Stop the heartbeat service
+     */
+    public void stop() {
+        if (!isRunning) {
+            System.out.println("HeartbeatService is not running");
+            return;
+        }
+        
+        isRunning = false;
+        
+        if (scheduler != null) {
+            scheduler.shutdown();
+            try {
+                if (!scheduler.awaitTermination(30, TimeUnit.SECONDS)) {
+                    scheduler.shutdownNow();
+                }
+            } catch (InterruptedException e) {
+                scheduler.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+        }
+        
+        System.out.println("HeartbeatService stopped");
+    }
+    
+    /**
+     * Send heartbeat with comprehensive system information
+     */
+    public void sendHeartbeat() {
+        try {
+            String payload = buildHeartbeatPayload();
+            boolean success = THBDevOpsAgent.sendAuthenticatedRequest(heartbeatUrl, payload);
+            
+            if (success) {
+                System.out.println("Heartbeat sent successfully");
+                lastHeartbeatSuccess = System.currentTimeMillis();
+                consecutiveFailures = 0;
+                // Server response processing no longer available with boolean return
+            } else {
+                handleHeartbeatFailure();
+            }
+        } catch (Exception e) {
+            System.err.println("Failed to send heartbeat: " + e.getMessage());
+            handleHeartbeatFailure();
+        }
+    }
+    
+    /**
+     * Send system metrics
+     */
+    public void sendMetrics() {
+        try {
+            String payload = buildMetricsPayload();
+            boolean success = THBDevOpsAgent.sendAuthenticatedRequest(metricsUrl, payload);
+            
+            if (success) {
+                System.out.println("Metrics sent successfully");
+                lastMetricsSuccess = System.currentTimeMillis();
+            } else {
+                handleMetricsFailure();
+            }
+        } catch (Exception e) {
+            System.err.println("Failed to send metrics: " + e.getMessage());
+            handleMetricsFailure();
+        }
+    }
+        
+    /**
+     * Send logs
+     */
+    public void sendLogs() {
+    try {
+        String payload = buildLogsPayload();
+        boolean success = THBDevOpsAgent.sendAuthenticatedRequest(logsUrl, payload);
+        
+        if (success) {
+            System.out.println("Logs sent successfully");
+            lastLogsSuccess = System.currentTimeMillis();
+        } else {
+            handleLogsFailure();
+        }
+    } catch (Exception e) {
+        System.err.println("Failed to send logs: " + e.getMessage());
+        handleLogsFailure();
+    }
+}
+    
+    /**
+     * Build comprehensive heartbeat payload with all system metrics - Java 8 compatible
+     */
+    private String buildHeartbeatPayload() {
+        StringBuilder payload = new StringBuilder();
+        payload.append("{");
+        
+        // Basic identification
+        payload.append("\"id\": \"").append(agentuuid).append("\", ");
+        payload.append("\"agent_uuid\": \"").append(escapeJson(agentuuid)).append("\", ");
+        payload.append("\"client_uuid\": \"").append(escapeJson(clientuuid)).append("\", ");
+        payload.append("\"agent_name\": \"").append(escapeJson(agentname)).append("\", ");
+        payload.append("\"status\": \"ACTIVE\", ");
+        payload.append("\"client_ip\": \"").append(escapeJson(clientIp)).append("\", ");
+        payload.append("\"hostname\": \"").append(escapeJson(hostname)).append("\", ");
+        payload.append("\"version\": \"{{AGENT_VERSION}}\", ");
+        
+        // System information
+        payload.append("\"java_version\": \"").append(escapeJson(javaVersion)).append("\", ");
+        payload.append("\"os_name\": \"").append(escapeJson(osName)).append("\", ");
+        payload.append("\"os_version\": \"").append(escapeJson(osVersion)).append("\", ");
+        payload.append("\"cpu_cores\": ").append(cpuCores).append(", ");
+        
+        // Memory metrics - Java 8 compatible
+        collectAndAppendMemoryMetrics(payload);
+        
+        // CPU metrics - Java 8 compatible
+        collectAndAppendCpuMetrics(payload);
+        
+        // Disk metrics
+        collectAndAppendDiskMetrics(payload);
+        
+        // Network metrics (basic)
+        collectAndAppendNetworkMetrics(payload);
+        
+        // Runtime metrics
+        collectAndAppendRuntimeMetrics(payload);
+        
+        // System info object
+        payload.append("\"system_info\": ").append(buildSystemInfoJson()).append(", ");
+        
+        // Tunnel status (placeholder)
+        payload.append("\"tunnel_status\": \"CONNECTED\", ");
+        
+        // Timestamps and monitoring
+        payload.append("\"last_heartbeat\": \"").append(getCurrentTimestamp()).append("\", ");
+        payload.append("\"consecutive_failures\": ").append(consecutiveFailures).append(", ");
+        
+        // Raw data (simplified for transmission)
+        payload.append("\"raw_data\": {");
+        payload.append("\"timestamp\": ").append(System.currentTimeMillis() / 1000).append(", ");
+        payload.append("\"jvm_start_time\": ").append(runtimeBean.getStartTime());
+        payload.append("}");
+        
+        payload.append("}");
+        return payload.toString();
+    }
+    
+    /**
+     * Get current timestamp in ISO format (Java 8 compatible)
+     */
+    private String getCurrentTimestamp() {
+        try {
+            // Java 8 compatible timestamp formatting
+            return new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss").format(new java.util.Date());
+        } catch (Exception e) {
+            return String.valueOf(System.currentTimeMillis());
+        }
+    }
+    
+    /**
+     * Collect and append memory metrics to payload - Java 8 compatible
+     */
+    private void collectAndAppendMemoryMetrics(StringBuilder payload) {
+        // JVM Memory
+        long totalMemory = Runtime.getRuntime().totalMemory();
+        long freeMemory = Runtime.getRuntime().freeMemory();
+        long maxMemory = Runtime.getRuntime().maxMemory();
+        long memoryUsed = totalMemory - freeMemory;
+        double memoryUsage = (double) memoryUsed / totalMemory * 100.0;
+        
+        payload.append("\"memory_used\": ").append(memoryUsed).append(", ");
+        payload.append("\"memory_total\": ").append(totalMemory).append(", ");
+        payload.append("\"memory_max\": ").append(maxMemory).append(", ");
+        payload.append("\"memory_usage\": ").append(String.format("%.2f", memoryUsage)).append(", ");
+        
+        // Basic swap information (fallback values for Java 8)
+        payload.append("\"swap_total\": 0, ");
+        payload.append("\"swap_used\": 0, ");
+        payload.append("\"swap_usage\": 0.0, ");
+    }
+    
+    /**
+     * Collect and append CPU metrics to payload - Java 8 compatible
+     */
+    private void collectAndAppendCpuMetrics(StringBuilder payload) {
+        // Basic CPU information - Java 8 compatible
+        double loadAverage = osBean.getSystemLoadAverage();
+        double cpuUsage = loadAverage > 0 ? Math.min(loadAverage * 10, 100.0) : 0.0; // Estimate from load
+        
+        payload.append("\"cpu_usage\": ").append(String.format("%.2f", cpuUsage)).append(", ");
+        payload.append("\"load_average\": ").append(String.format("%.2f", loadAverage)).append(", ");
+    }
+    
+    /**
+     * Collect and append disk metrics to payload
+     */
+    private void collectAndAppendDiskMetrics(StringBuilder payload) {
+        try {
+            // Disk usage for root filesystem
+            File root = new File("/");
+            if (!root.exists()) {
+                root = new File("C:\\"); // Windows fallback
+            }
+            
+            long totalSpace = root.getTotalSpace();
+            long freeSpace = root.getFreeSpace();
+            long usedSpace = totalSpace - freeSpace;
+            double diskUsage = totalSpace > 0 ? (double) usedSpace / totalSpace * 100.0 : 0.0;
+            
+            payload.append("\"disk_usage\": ").append(String.format("%.2f", diskUsage)).append(", ");
+            
+            // Basic disk I/O stats (placeholder values for Java 8 compatibility)
+            payload.append("\"disk_read_bytes\": 0, ");
+            payload.append("\"disk_write_bytes\": 0, ");
+            
+        } catch (Exception e) {
+            payload.append("\"disk_usage\": 0.0, ");
+            payload.append("\"disk_read_bytes\": 0, ");
+            payload.append("\"disk_write_bytes\": 0, ");
+        }
+    }
+    
+    /**
+     * Collect and append network metrics to payload
+     */
+    private void collectAndAppendNetworkMetrics(StringBuilder payload) {
+        try {
+            // Basic network information (Java 8 compatible placeholders)
+            payload.append("\"network_bytes_sent\": 0, ");
+            payload.append("\"network_bytes_received\": 0, ");
+        } catch (Exception e) {
+            payload.append("\"network_bytes_sent\": 0, ");
+            payload.append("\"network_bytes_received\": 0, ");
+        }
+    }
+    
+    /**
+     * Collect and append runtime metrics to payload
+     */
+    private void collectAndAppendRuntimeMetrics(StringBuilder payload) {
+        long currentTime = System.currentTimeMillis();
+        long uptimeMs = runtimeBean.getUptime();
+        long uptimeSeconds = uptimeMs / 1000;
+        String uptime = formatUptime(uptimeSeconds);
+        
+        payload.append("\"uptime_seconds\": ").append(uptimeSeconds).append(", ");
+        payload.append("\"uptime\": \"").append(escapeJson(uptime)).append("\", ");
+    }
+    
+    /**
+     * Build system information JSON object
+     */
+    private String buildSystemInfoJson() {
+        StringBuilder json = new StringBuilder();
+        json.append("{");
+        
+        json.append("\"jvm_name\": \"").append(escapeJson(runtimeBean.getVmName())).append("\", ");
+        json.append("\"jvm_vendor\": \"").append(escapeJson(runtimeBean.getVmVendor())).append("\", ");
+        json.append("\"jvm_version\": \"").append(escapeJson(runtimeBean.getVmVersion())).append("\", ");
+        json.append("\"available_processors\": ").append(osBean.getAvailableProcessors()).append(", ");
+        json.append("\"arch\": \"").append(escapeJson(osBean.getArch())).append("\", ");
+        json.append("\"start_time\": ").append(runtimeBean.getStartTime()).append(", ");
+        json.append("\"class_path_length\": ").append(runtimeBean.getClassPath().length());
+        
+        json.append("}");
+        return json.toString();
+    }
+    
+    /**
+     * Format uptime in human-readable format
+     */
+    private String formatUptime(long seconds) {
+        long days = seconds / 86400;
+        long hours = (seconds % 86400) / 3600;
+        long minutes = (seconds % 3600) / 60;
+        long secs = seconds % 60;
+        
+        return String.format("%dd %02dh %02dm %02ds", days, hours, minutes, secs);
+    }
+    
+    /**
+     * Build metrics payload
+     */
+    private String buildMetricsPayload() {
+        StringBuilder payload = new StringBuilder();
+        payload.append("{");
+        payload.append("\"agent_uuid\": \"").append(escapeJson(agentuuid)).append("\", ");
+        payload.append("\"timestamp\": ").append(System.currentTimeMillis()).append(", ");
+        payload.append("\"metrics\": {");
+        
+        // System metrics
+        payload.append("\"system\": {");
+        payload.append("\"cpu_usage\": ").append(String.format("%.2f", getBasicCpuUsage())).append(", ");
+        payload.append("\"memory_usage\": ").append(String.format("%.2f", getMemoryUsage())).append(", ");
+        payload.append("\"disk_usage\": ").append(String.format("%.2f", getDiskUsage())).append(", ");
+        payload.append("\"load_average\": ").append(String.format("%.2f", osBean.getSystemLoadAverage()));
+        payload.append("}, ");
+        
+        // JVM metrics
+        payload.append("\"jvm\": {");
+        payload.append("\"heap_used\": ").append(Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()).append(", ");
+        payload.append("\"heap_max\": ").append(Runtime.getRuntime().maxMemory()).append(", ");
+        payload.append("\"uptime\": ").append(runtimeBean.getUptime());
+        payload.append("}");
+        
+        payload.append("}");
+        payload.append("}");
+        
+        return payload.toString();
+    }
+    
+    /**
+     * Get basic CPU usage estimate (Java 8 compatible)
+     */
+    private double getBasicCpuUsage() {
+        double loadAverage = osBean.getSystemLoadAverage();
+        return loadAverage > 0 ? Math.min(loadAverage * 10, 100.0) : 0.0;
+    }
+    
+    /**
+     * Get current memory usage percentage
+     */
+    private double getMemoryUsage() {
+        long totalMemory = Runtime.getRuntime().totalMemory();
+        long freeMemory = Runtime.getRuntime().freeMemory();
+        return (double) (totalMemory - freeMemory) / totalMemory * 100.0;
+    }
+    
+    /**
+     * Get current disk usage percentage
+     */
+    private double getDiskUsage() {
+        try {
+            File root = new File("/");
+            if (!root.exists()) {
+                root = new File("C:\\");
+            }
+            
+            long totalSpace = root.getTotalSpace();
+            long freeSpace = root.getFreeSpace();
+            return totalSpace > 0 ? (double) (totalSpace - freeSpace) / totalSpace * 100.0 : 0.0;
+        } catch (Exception e) {
+            return 0.0;
+        }
+    }
+    
+    /**
+     * Process server response for dynamic configuration
+     */
+    private void processServerResponse(String response) {
+        try {
+            Matcher matcher = INTERVAL_PATTERN.matcher(response);
+            while (matcher.find()) {
+                String intervalType = matcher.group(1);
+                int newInterval = Integer.parseInt(matcher.group(2));
+                System.out.println("Server requested " + intervalType + " interval: " + newInterval + "ms");
+            }
+            
+            if (CONFIG_UPDATE_PATTERN.matcher(response).find()) {
+                System.out.println("Server requested configuration update");
+            }
+        } catch (Exception e) {
+            System.err.println("Error processing server response: " + e.getMessage());
+        }
+    }
+    
+    /**
+     * Build logs payload
+     */
+    private String buildLogsPayload() {
+        StringBuilder payload = new StringBuilder();
+        payload.append("{");
+        payload.append("\"agent_uuid\": \"").append(escapeJson(agentuuid)).append("\", ");
+        payload.append("\"timestamp\": ").append(System.currentTimeMillis()).append(", ");
+        payload.append("\"logs\": [");
+        
+        payload.append("{");
+        payload.append("\"timestamp\": ").append(System.currentTimeMillis()).append(", ");
+        payload.append("\"level\": \"INFO\", ");
+        payload.append("\"source\": \"HeartbeatService\", ");
+        payload.append("\"message\": \"Service running normally with enhanced monitoring (Java 8 compatible)\"");
+        payload.append("}");
+        
+        payload.append("]");
+        payload.append("}");
+        
+        return payload.toString();
+    }
+    
+    /**
+     * Escape JSON string values
+     */
+    private String escapeJson(String value) {
+        if (value == null) return "";
+        return value.replace("\\", "\\\\")
+                   .replace("\"", "\\\"")
+                   .replace("\n", "\\n")
+                   .replace("\r", "\\r")
+                   .replace("\t", "\\t");
+    }
+    
+    /**
+     * Handle heartbeat failure
+     */
+    private void handleHeartbeatFailure() {
+        consecutiveFailures++;
+        long timeSinceLastSuccess = System.currentTimeMillis() - lastHeartbeatSuccess;
+        
+        if (timeSinceLastSuccess > 3600000) { // 1 hour
+            System.err.println("No successful heartbeat for over 1 hour. Consecutive failures: " + consecutiveFailures);
+        }
+    }
+    
+    /**
+     * Handle metrics failure
+     */
+    private void handleMetricsFailure() {
+        long timeSinceLastSuccess = System.currentTimeMillis() - lastMetricsSuccess;
+        
+        if (timeSinceLastSuccess > 7200000) { // 2 hours
+            System.err.println("No successful metrics submission for over 2 hours");
+        }
+    }
+    
+    /**
+     * Handle logs failure
+     */
+    private void handleLogsFailure() {
+        long timeSinceLastSuccess = System.currentTimeMillis() - lastLogsSuccess;
+        
+        if (timeSinceLastSuccess > 3600000) { // 1 hour
+            System.err.println("No successful log submission for over 1 hour");
+        }
+    }
+    
+    // Getter methods for monitoring
+    public boolean isRunning() { return isRunning; }
+    public long getLastHeartbeatSuccess() { return lastHeartbeatSuccess; }
+    public long getLastMetricsSuccess() { return lastMetricsSuccess; }
+    public long getLastLogsSuccess() { return lastLogsSuccess; }
+    public int getConsecutiveFailures() { return consecutiveFailures; }
+    public String getHostname() { return hostname; }
+    public String getClientIp() { return clientIp; }
+    public String getJavaVersion() { return javaVersion; }
+    public String getOsName() { return osName; }
+    public String getOsVersion() { return osVersion; }
+    public int getCpuCores() { return cpuCores; }
+    
+    /**
+     * Get comprehensive system status as JSON
+     */
+    public String getSystemStatus() {
+        StringBuilder status = new StringBuilder();
+        status.append("{");
+        status.append("\"service_running\": ").append(isRunning).append(", ");
+        status.append("\"last_heartbeat\": ").append(lastHeartbeatSuccess).append(", ");
+        status.append("\"consecutive_failures\": ").append(consecutiveFailures).append(", ");
+        status.append("\"hostname\": \"").append(escapeJson(hostname)).append("\", ");
+        status.append("\"uptime_seconds\": ").append(runtimeBean.getUptime() / 1000).append(", ");
+        status.append("\"cpu_usage\": ").append(String.format("%.2f", getBasicCpuUsage())).append(", ");
+        status.append("\"memory_usage\": ").append(String.format("%.2f", getMemoryUsage()));
+        status.append("}");
+        return status.toString();
+    }
+}

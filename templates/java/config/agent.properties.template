@@ -1,0 +1,199 @@
+# THB DevOps Agent Configuration
+# Generated: {{BUILD_TIME}}
+# Agent: {{AGENT_NAME}} ({{AGENT_UUID}})
+
+# ===========================
+# AGENT CONFIGURATION
+# ===========================
+agent.uuid={{AGENT_UUID}}
+agent.name={{AGENT_NAME}}
+client.uuid={{CLIENT_ID}}
+
+# ===========================
+# AUTHENTICATION CONFIGURATION
+# ===========================
+# Authentication token from database (agents.auth_token)
+agent.auth.token={{AUTH_TOKEN}}
+
+# API endpoints that require authentication
+auth.enabled.endpoints=/api/heartbeat,/api/metrics,/api/logs
+auth.token.required=true
+
+# ===========================
+# SERVER CONFIGURATION  
+# ===========================
+server.url={{SERVER_URL}}
+heartbeat.url={{SERVER_URL}}/api/heartbeat/{{AGENT_UUID}}
+metrics.url={{SERVER_URL}}/api/metrics/{{AGENT_UUID}}
+logs.url={{SERVER_URL}}/api/logs/{{AGENT_UUID}}
+
+# Connection settings
+connection.timeout.ms=30000
+read.timeout.ms=30000
+retry.max.attempts=3
+retry.backoff.ms=5000
+
+# ===========================
+# HEARTBEAT CONFIGURATION
+# ===========================
+heartbeat.enabled={{FEATURE_HEARTBEAT}}
+heartbeat.interval.minutes={{HEARTBEAT_INTERVAL_MINUTES}}
+heartbeat.timeout.ms=30000
+heartbeat.retry.on.failure=true
+heartbeat.include.system.info=true
+
+# ===========================
+# METRICS CONFIGURATION
+# ===========================
+metrics.enabled={{FEATURE_METRICS}}
+metrics.interval.minutes={{METRICS_INTERVAL_MINUTES}}
+metrics.timeout.ms=30000
+metrics.system.enabled=true
+metrics.jvm.enabled=true
+metrics.include.disk.usage=true
+metrics.include.memory.details=true
+metrics.include.cpu.details=true
+
+# ===========================
+# LOGGING CONFIGURATION
+# ===========================
+logs.enabled={{FEATURE_LOGS}}
+logs.interval.minutes={{LOGS_INTERVAL_MINUTES}}
+logs.timeout.ms=30000
+logs.buffer.size=1000
+logs.level.minimum=INFO
+logs.include.system.logs=true
+logs.include.application.logs=true
+
+# ===========================
+# SECURITY SETTINGS
+# ===========================
+ssl.verify.hostname=true
+ssl.verify.certificates=true
+auth.agent.uuid.required=true
+security.enable.token.validation=true
+
+# ===========================
+# FEATURE CONFIGURATION
+# ===========================
+# Dynamic features controlled by database
+feature.scrape_nodelogs={{FEATURE_SCRAPE_LOGS}}
+feature.scrape_nodemetrics={{FEATURE_METRICS}}
+feature.scrape_dockerlogs={{FEATURE_DOCKERLOGS}}
+feature.scrape_dockermetrics={{FEATURE_DOCKERMETRICS}}
+feature.tunnel={{FEATURE_TUNNEL}}
+
+# Global feature list
+features.enabled={{FEATURES_ENABLED}}
+features.total.count={{FEATURES_COUNT}}
+
+# ===========================
+# NODE LOG SCRAPER CONFIGURATION
+# ===========================
+# NodeLogScraper specific settings
+feature.scrape_nodelogs.interval.ms={{FEATURE_SCRAPE_LOGS_INTERVAL_MS}}
+feature.scrape_nodelogs.logPaths={{NODE_LOG_PATHS}}
+feature.scrape_nodelogs.logFormat={{NODE_LOG_FORMAT}}
+feature.scrape_nodelogs.maxFileSize={{NODE_LOG_MAX_FILE_SIZE}}
+feature.scrape_nodelogs.retentionDays={{NODE_LOG_RETENTION_DAYS}}
+feature.scrape_nodelogs.bufferSize={{NODE_LOG_BUFFER_SIZE}}
+feature.scrape_nodelogs.flushInterval={{NODE_LOG_FLUSH_INTERVAL}}
+feature.scrape_nodelogs.includeSystemLogs={{NODE_LOG_INCLUDE_SYSTEM}}
+feature.scrape_nodelogs.includeApplicationLogs={{NODE_LOG_INCLUDE_APP}}
+feature.scrape_nodelogs.watchNewFiles={{NODE_LOG_WATCH_NEW_FILES}}
+feature.scrape_nodelogs.followSymlinks={{NODE_LOG_FOLLOW_SYMLINKS}}
+
+# ===========================
+# NODE METRICS SCRAPER CONFIGURATION
+# ===========================
+# NodeMetricsScraper specific settings
+feature.scrape_nodemetrics.interval.ms={{FEATURE_METRICS_INTERVAL_MS}}
+feature.scrape_nodemetrics.includeCPU={{NODE_METRICS_INCLUDE_CPU}}
+feature.scrape_nodemetrics.includeMemory={{NODE_METRICS_INCLUDE_MEMORY}}
+feature.scrape_nodemetrics.includeDisk={{NODE_METRICS_INCLUDE_DISK}}
+feature.scrape_nodemetrics.includeNetwork={{NODE_METRICS_INCLUDE_NETWORK}}
+feature.scrape_nodemetrics.alertThreshold={{NODE_METRICS_ALERT_THRESHOLD}}
+feature.scrape_nodemetrics.metricsPort={{NODE_METRICS_PORT}}
+feature.scrape_nodemetrics.collectionInterval={{NODE_METRICS_COLLECTION_INTERVAL}}
+feature.scrape_nodemetrics.includeProcessMetrics={{NODE_METRICS_INCLUDE_PROCESS}}
+feature.scrape_nodemetrics.includeSystemMetrics={{NODE_METRICS_INCLUDE_SYSTEM}}
+feature.scrape_nodemetrics.includeLoadAverages={{NODE_METRICS_INCLUDE_LOAD}}
+
+# ===========================
+# DOCKER LOG SCRAPER CONFIGURATION
+# ===========================
+# DockerLogScraper specific settings
+feature.scrape_dockerlogs.interval.ms={{FEATURE_DOCKERLOGS_INTERVAL_MS}}
+feature.scrape_dockerlogs.dockerHost={{DOCKER_HOST}}
+feature.scrape_dockerlogs.containerFilters={{DOCKER_CONTAINER_FILTERS}}
+feature.scrape_dockerlogs.includeStdout={{DOCKER_LOG_INCLUDE_STDOUT}}
+feature.scrape_dockerlogs.includeStderr={{DOCKER_LOG_INCLUDE_STDERR}}
+feature.scrape_dockerlogs.maxLinesPerContainer={{DOCKER_LOG_MAX_LINES}}
+feature.scrape_dockerlogs.bufferMaxSize={{DOCKER_LOG_BUFFER_SIZE}}
+feature.scrape_dockerlogs.flushIntervalSeconds={{DOCKER_LOG_FLUSH_INTERVAL}}
+feature.scrape_dockerlogs.trackContainerTimes={{DOCKER_LOG_TRACK_TIMES}}
+feature.scrape_dockerlogs.dockerAvailabilityCheck={{DOCKER_LOG_AVAILABILITY_CHECK}}
+feature.scrape_dockerlogs.defaultSinceMinutes={{DOCKER_LOG_DEFAULT_SINCE}}
+
+# ===========================
+# DOCKER METRICS SCRAPER CONFIGURATION
+# ===========================
+# DockerMetricsScraper specific settings
+feature.scrape_dockermetrics.interval.ms={{FEATURE_DOCKERMETRICS_INTERVAL_MS}}
+feature.scrape_dockermetrics.dockerHost={{DOCKER_HOST}}
+feature.scrape_dockermetrics.metricsPort={{DOCKER_METRICS_PORT}}
+feature.scrape_dockermetrics.includeNetworkStats={{DOCKER_METRICS_INCLUDE_NETWORK}}
+feature.scrape_dockermetrics.includeVolumeStats={{DOCKER_METRICS_INCLUDE_VOLUME}}
+feature.scrape_dockermetrics.collectContainerStats={{DOCKER_METRICS_COLLECT_CONTAINER}}
+feature.scrape_dockermetrics.collectImageStats={{DOCKER_METRICS_COLLECT_IMAGE}}
+feature.scrape_dockermetrics.collectSystemInfo={{DOCKER_METRICS_COLLECT_SYSTEM}}
+feature.scrape_dockermetrics.collectResourceAggregates={{DOCKER_METRICS_COLLECT_AGGREGATES}}
+feature.scrape_dockermetrics.statsInterval={{DOCKER_METRICS_STATS_INTERVAL}}
+feature.scrape_dockermetrics.dockerEndpoint={{DOCKER_METRICS_ENDPOINT}}
+
+# ===========================
+# TUNNEL CONFIGURATION
+# ===========================
+# Reverse tunnel configuration
+feature.tunnel.enabled={{FEATURE_TUNNEL}}
+feature.tunnel.interval.ms={{FEATURE_TUNNEL_INTERVAL_MS}}
+feature.tunnel.serverHost={{TUNNEL_SERVER_HOST}}
+feature.tunnel.serverPort={{TUNNEL_SERVER_PORT}}
+feature.tunnel.localPort={{TUNNEL_LOCAL_PORT}}
+feature.tunnel.keepAlive={{TUNNEL_KEEP_ALIVE}}
+feature.tunnel.reconnectInterval={{TUNNEL_RECONNECT_INTERVAL}}
+
+# ===========================
+# ENVIRONMENT CONFIGURATION
+# ===========================
+environments={{ENVIRONMENTS}}
+environment.auto.detection=true
+build.version={{VERSION}}
+build.system=enhanced-template-system
+build.timestamp={{BUILD_TIME}}
+build.enhanced.builder.version=2.0
+
+# ===========================
+# SYSTEM PROPERTIES MAPPING
+# ===========================
+# System properties that will be set for feature classes
+system.property.agent.uuid={{AGENT_UUID}}
+system.property.server.url={{SERVER_URL}}
+system.property.feature.scrape_nodelogs.interval.ms={{FEATURE_SCRAPE_LOGS_INTERVAL_MS}}
+system.property.feature.scrape_nodemetrics.interval.ms={{FEATURE_METRICS_INTERVAL_MS}}
+system.property.feature.scrape_dockerlogs.interval.ms={{FEATURE_DOCKERLOGS_INTERVAL_MS}}
+system.property.feature.scrape_dockermetrics.interval.ms={{FEATURE_DOCKERMETRICS_INTERVAL_MS}}
+
+# ===========================
+# CONFIGURATION PRIORITY SYSTEM
+# ===========================
+# Configuration priority: heartbeat response > agent.properties > defaults
+response.processing.enabled=true
+response.config.update.priority=HIGHEST
+config.checker.enabled=true
+config.checker.interval.seconds=30
+
+# Feature service configuration
+feature.services.auto.start=true
+feature.services.startup.delay.ms=5000
+feature.services.shutdown.timeout.ms=10000

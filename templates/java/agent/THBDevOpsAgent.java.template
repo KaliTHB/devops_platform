@@ -1,0 +1,879 @@
+package com.thb.devops;
+
+import java.io.*;
+import java.net.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.time.Instant;
+import java.nio.charset.StandardCharsets;
+import java.lang.management.ManagementFactory;
+
+/**
+ * THB DevOpsAgent - Enhanced Main Agent Class with Integrated Connection Manager
+ * Configuration loaded from agent.properties inside package at runtime
+ * Task Scheduling: Dynamic (agent.properties + heartbeat response priority)
+ */
+public class THBDevOpsAgent {
+    // Static configuration loaded from agent.properties inside the package
+    private static String AGENT_UUID = null;
+    private static String AGENT_NAME = null;
+    private static String CLIENT_UUID = null;
+    private static String AUTH_TOKEN = null;
+    private static String SERVER_URL = null;
+    private static String VERSION = null;
+    
+    // Connection endpoints - built dynamically from agent.properties values
+    private static String HEARTBEAT_URL = null;
+    private static String METRICS_URL = null;
+    private static String LOGS_URL = null;
+    
+    // Network Connection Manager Settings
+    private static final int CONNECTION_TIMEOUT = 30000;
+    private static final int READ_TIMEOUT = 30000;
+    private static final int MAX_RETRIES = 3;
+    private static final int RETRY_BACKOFF_MS = 5000;
+    
+    // Task Scheduling Configuration - dynamically loaded from agent.properties
+    private static volatile long HEARTBEAT_INTERVAL_MS = 900000; // 15 minutes default
+    private static volatile long METRICS_INTERVAL_MS = 1800000;  // 30 minutes default
+    private static volatile long LOGS_INTERVAL_MS = 600000;      // 10 minutes default
+    
+    // Runtime configuration - updated from heartbeat responses (PRIORITY)
+    private static volatile Map<String, Long> serverIntervals = new ConcurrentHashMap<>();
+    private static volatile boolean configUpdateReceived = false;
+    private static volatile long lastConfigUpdate = 0;
+    
+    // Agent State Management
+    private static volatile boolean running = true;
+    private static volatile Set<String> enabledFeatures = new HashSet<>();
+    private static final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(6);
+    private static final Map<String, Object> featureServices = new ConcurrentHashMap<>();
+    private static final Map<String, ScheduledFuture<?>> scheduledTasks = new ConcurrentHashMap<>();
+    
+    // Properties loaded from agent.properties at runtime
+    private static final Properties agentProperties = new Properties();
+    
+    public static void main(String[] args) {
+        System.out.println("Starting THB DevOps Agent with Enhanced Connection Manager...");
+        System.out.println("Configuration will be loaded from agent.properties inside package");
+        System.out.println("======================================================================");
+        
+        THBDevOpsAgent agent = new THBDevOpsAgent();
+        
+        // Load configuration from agent.properties first
+        if (!agent.loadAgentProperties()) {
+            System.err.println("Failed to load agent.properties. Exiting...");
+            return;
+        }
+        
+        // Display loaded configuration
+        System.out.println("======================================================================");
+        System.out.println("   Agent UUID: " + AGENT_UUID);
+        System.out.println("   Agent Name: " + AGENT_NAME);
+        System.out.println("   Client ID: " + CLIENT_UUID);
+        System.out.println("   Server URL: " + SERVER_URL);
+        System.out.println("   Auth Token: " + (AUTH_TOKEN != null ? "[CONFIGURED]" : "[MISSING]"));
+        System.out.println("   Version: " + VERSION);
+        System.out.println("======================================================================");
+        
+        // Test connectivity before starting services
+        if (!agent.testConnectivity()) {
+            System.err.println("Connectivity test failed. Exiting...");
+            return;
+        }
+        
+        // Start agent services
+        agent.start();
+    }
+    
+    /**
+     * INITIALIZATION FUNCTION - Load configuration from agent.properties
+     * Enhanced builder only adds configs to agent.properties, not Java files
+     */
+    private boolean loadAgentProperties() {
+        try {
+            System.out.println("Loading agent.properties configuration...");
+            
+            // Try to load from classpath first, then from file system
+            InputStream propStream = null;
+            try {
+                // Try classpath (inside JAR)
+                propStream = getClass().getClassLoader().getResourceAsStream("agent.properties");
+                if (propStream == null) {
+                    // Try file system (external config)
+                    File propFile = new File("agent.properties");
+                    if (propFile.exists()) {
+                        propStream = new FileInputStream(propFile);
+                    }
+                }
+                
+                if (propStream != null) {
+                    agentProperties.load(propStream);
+                    System.out.println("Agent properties loaded successfully");
+                    
+                    // Override static values with properties if available
+                    updateConfigFromProperties();
+                    return true;
+                } else {
+                    System.err.println("No agent.properties found in classpath or file system");
+                    return false;
+                }
+                
+            } finally {
+                if (propStream != null) {
+                    propStream.close();
+                }
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error loading agent.properties: " + e.getMessage());
+            return false;
+        }
+    }
+    
+    /**
+     * Update configuration from agent.properties
+     * Loads all static configuration values from the properties file
+     */
+    private void updateConfigFromProperties() {
+        try {
+            System.out.println("Loading configuration from agent.properties...");
+            
+            // Load core agent identity from properties
+            AGENT_UUID = agentProperties.getProperty("agent.uuid");
+            AGENT_NAME = agentProperties.getProperty("agent.name");
+            CLIENT_UUID = agentProperties.getProperty("client.uuid");
+            AUTH_TOKEN = agentProperties.getProperty("agent.auth.token");
+            SERVER_URL = agentProperties.getProperty("server.url");
+            VERSION = agentProperties.getProperty("version");
+            
+            // Validate required properties
+            if (AGENT_UUID == null || AGENT_UUID.trim().isEmpty()) {
+                throw new RuntimeException("agent.uuid is required in agent.properties");
+            }
+            if (AUTH_TOKEN == null || AUTH_TOKEN.trim().isEmpty()) {
+                throw new RuntimeException("agent.auth.token is required in agent.properties");
+            }
+            if (SERVER_URL == null || SERVER_URL.trim().isEmpty()) {
+                throw new RuntimeException("server.url is required in agent.properties");
+            }
+            
+            // Build connection endpoints from properties
+            HEARTBEAT_URL = agentProperties.getProperty("heartbeat.url", SERVER_URL + "/api/heartbeat/" + AGENT_UUID);
+            METRICS_URL = agentProperties.getProperty("metrics.url", SERVER_URL + "/api/metrics/" + AGENT_UUID);
+            LOGS_URL = agentProperties.getProperty("logs.url", SERVER_URL + "/api/logs/" + AGENT_UUID);
+            
+            System.out.println("Configuration loaded from agent.properties:");
+            System.out.println("   Agent UUID: " + AGENT_UUID);
+            System.out.println("   Agent Name: " + AGENT_NAME);
+            System.out.println("   Client ID: " + CLIENT_UUID);
+            System.out.println("   Server URL: " + SERVER_URL);
+            System.out.println("   Auth Token: " + (AUTH_TOKEN != null ? "[CONFIGURED]" : "[MISSING]"));
+            System.out.println("   Version: " + VERSION);
+            System.out.println("   Heartbeat URL: " + HEARTBEAT_URL);
+            System.out.println("   Metrics URL: " + METRICS_URL);
+            System.out.println("   Logs URL: " + LOGS_URL);
+            
+            // Update scheduling intervals from properties
+            String heartbeatInterval = agentProperties.getProperty("heartbeat.interval.minutes", "15");
+            String metricsInterval = agentProperties.getProperty("metrics.interval.minutes", "30");
+            String logsInterval = agentProperties.getProperty("logs.interval.minutes", "10");
+            
+            HEARTBEAT_INTERVAL_MS = Long.parseLong(heartbeatInterval) * 60000;
+            METRICS_INTERVAL_MS = Long.parseLong(metricsInterval) * 60000;
+            LOGS_INTERVAL_MS = Long.parseLong(logsInterval) * 60000;
+            
+            System.out.println("Scheduling intervals loaded from agent.properties:");
+            System.out.println("   Heartbeat: " + heartbeatInterval + " minutes");
+            System.out.println("   Metrics: " + metricsInterval + " minutes");
+            System.out.println("   Logs: " + logsInterval + " minutes");
+            
+            // Update enabled features from properties
+            String featuresEnabled = agentProperties.getProperty("features.enabled", "");
+            if (!featuresEnabled.isEmpty()) {
+                enabledFeatures.clear();
+                enabledFeatures.addAll(Arrays.asList(featuresEnabled.split(",")));
+                System.out.println("Features enabled from agent.properties: " + enabledFeatures);
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error updating config from agent.properties: " + e.getMessage());
+            throw new RuntimeException("Failed to load configuration from agent.properties", e);
+        }
+    }
+    
+    public void start() {
+        try {
+            // Initialize enabled features
+            initializeEnabledFeatures();
+            
+            // Start dynamic scheduling system
+            startDynamicScheduler();
+            
+            // Start feature services
+            startFeatureServices();
+            
+            System.out.println("THB DevOps Agent started successfully with dynamic scheduling");
+            
+            // Keep agent running with periodic health checks
+            while (running) {
+                Thread.sleep(10000);
+                performHealthCheck();
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Agent startup failed: " + e.getMessage());
+            e.printStackTrace();
+        } finally {
+            shutdown();
+        }
+    }
+    
+    /**
+     * DYNAMIC SCHEDULER - Task scheduling based on agent.properties + heartbeat response priority
+     * Heartbeat response has PRIORITY and can override scheduling
+     */
+    private void startDynamicScheduler() {
+        System.out.println("Starting Dynamic Task Scheduler...");
+        System.out.println("   Mode: agent.properties + heartbeat response priority");
+        System.out.println("   Heartbeat response can override scheduling intervals");
+        
+        // Schedule heartbeat task
+        scheduleTask("heartbeat", new Runnable() {
+            @Override
+            public void run() {
+                if (running) {
+                    sendHeartbeat();
+                }
+            }
+        }, 0, getCurrentInterval("heartbeat", HEARTBEAT_INTERVAL_MS));
+        
+        // Schedule metrics task
+        scheduleTask("metrics", new Runnable() {
+            @Override
+            public void run() {
+                if (running) {
+                    sendMetrics();
+                }
+            }
+        }, 60000, getCurrentInterval("metrics", METRICS_INTERVAL_MS));
+        
+        // Schedule logs task
+        scheduleTask("logs", new Runnable() {
+            @Override
+            public void run() {
+                if (running) {
+                    sendLogs();
+                }
+            }
+        }, 30000, getCurrentInterval("logs", LOGS_INTERVAL_MS));
+        
+        // Schedule configuration checker (checks for heartbeat response updates)
+        scheduleTask("config_checker", new Runnable() {
+            @Override
+            public void run() {
+                if (running) {
+                    checkConfigurationUpdates();
+                }
+            }
+        }, 5000, 30000); // Check every 30 seconds
+        
+        System.out.println("Dynamic Task Scheduler started successfully");
+    }
+    
+    /**
+     * Get current interval with heartbeat response priority
+     * Heartbeat response overrides agent.properties if available
+     */
+    private long getCurrentInterval(String taskType, long defaultInterval) {
+        String serverIntervalKey = taskType + "_interval";
+        if (serverIntervals.containsKey(serverIntervalKey)) {
+            long serverInterval = serverIntervals.get(serverIntervalKey);
+            System.out.println("Using server-provided interval for " + taskType + ": " + (serverInterval/60000) + " minutes");
+            return serverInterval;
+        }
+        return defaultInterval;
+    }
+    
+    /**
+     * Schedule or reschedule a task with new interval
+     */
+    private void scheduleTask(String taskName, Runnable task, long initialDelay, long interval) {
+        // Cancel existing task if running
+        ScheduledFuture<?> existingTask = scheduledTasks.get(taskName);
+        if (existingTask != null && !existingTask.isCancelled()) {
+            existingTask.cancel(false);
+            System.out.println("Cancelled existing " + taskName + " task");
+        }
+        
+        // Schedule new task
+        ScheduledFuture<?> newTask = scheduler.scheduleAtFixedRate(
+            task, initialDelay, interval, TimeUnit.MILLISECONDS
+        );
+        scheduledTasks.put(taskName, newTask);
+        
+        System.out.println("Scheduled " + taskName + " task: " + (interval/60000) + " minutes interval");
+    }
+    
+    /**
+     * Check for configuration updates from heartbeat responses
+     * This method handles the "heartbeat response priority" requirement
+     */
+    private void checkConfigurationUpdates() {
+        if (configUpdateReceived && System.currentTimeMillis() - lastConfigUpdate > 5000) {
+            System.out.println("Processing configuration update from heartbeat response...");
+            
+            // Update task scheduling if intervals changed
+            boolean intervalChanged = false;
+            
+            for (String key : serverIntervals.keySet()) {
+                if (key.contains("_interval")) {
+                    intervalChanged = true;
+                    break;
+                }
+            }
+            
+            if (intervalChanged) {
+                System.out.println("Intervals changed from heartbeat response, rescheduling tasks...");
+                
+                // Reschedule tasks with new intervals
+                scheduleTask("heartbeat", new Runnable() {
+                    @Override
+                    public void run() {
+                        if (running) sendHeartbeat();
+                    }
+                }, 0, getCurrentInterval("heartbeat", HEARTBEAT_INTERVAL_MS));
+                
+                scheduleTask("metrics", new Runnable() {
+                    @Override
+                    public void run() {
+                        if (running) sendMetrics();
+                    }
+                }, 0, getCurrentInterval("metrics", METRICS_INTERVAL_MS));
+                
+                scheduleTask("logs", new Runnable() {
+                    @Override
+                    public void run() {
+                        if (running) sendLogs();
+                    }
+                }, 0, getCurrentInterval("logs", LOGS_INTERVAL_MS));
+            }
+            
+            configUpdateReceived = false;
+        }
+    }
+    
+    /**
+     * NETWORK CONNECTOR - Static method for authenticated requests
+     * Can be called from subclasses without instantiating THBDevOpsAgent
+     */
+    public static boolean sendAuthenticatedRequest(String endpointUrl, String payload) {
+        return sendAuthenticatedRequest(endpointUrl, payload, "POST");
+    }
+    
+    public static boolean sendAuthenticatedRequest(String endpointUrl, String payload, String method) {
+        for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+            try {
+                boolean success = performAuthenticatedRequest(endpointUrl, payload, method);
+                if (success) {
+                    if (attempt > 1) {
+                        System.out.println("Request successful on attempt " + attempt);
+                    }
+                    return true;
+                }
+                
+                if (attempt < MAX_RETRIES) {
+                    System.out.println("Request failed, retrying in " + RETRY_BACKOFF_MS + "ms... (attempt " + attempt + ")");
+                    Thread.sleep(RETRY_BACKOFF_MS);
+                }
+                
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                System.err.println("Request interrupted");
+                return false;
+            } catch (Exception e) {
+                System.err.println("Request failed (attempt " + attempt + "): " + e.getMessage());
+                
+                if (attempt < MAX_RETRIES) {
+                    try {
+                        Thread.sleep(RETRY_BACKOFF_MS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                }
+            }
+        }
+        
+        System.err.println("Request failed after " + MAX_RETRIES + " attempts");
+        return false;
+    }
+    
+    /**
+     * Core HTTP request method with authentication and heartbeat response processing
+     */
+    private static boolean performAuthenticatedRequest(String urlString, String payload, String method) throws IOException {
+        HttpURLConnection connection = null;
+        
+        try {
+            URL url = new URL(urlString);
+            connection = (HttpURLConnection) url.openConnection();
+            
+            // Configure connection
+            connection.setRequestMethod(method);
+            connection.setConnectTimeout(CONNECTION_TIMEOUT);
+            connection.setReadTimeout(READ_TIMEOUT);
+            connection.setDoOutput(payload != null);
+            connection.setDoInput(true);
+            
+            // Set authentication headers
+            System.out.println("Setting authentication headers for " + method + " " + urlString);
+            connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            connection.setRequestProperty("User-Agent", "THB-DevOps-Agent/" + VERSION);
+            connection.setRequestProperty("Accept", "application/json");
+            connection.setRequestProperty("X-Agent-UUID", AGENT_UUID);
+            connection.setRequestProperty("X-Agent-Name", AGENT_NAME);
+            connection.setRequestProperty("X-Client-ID", CLIENT_UUID);
+            connection.setRequestProperty("X-Timestamp", String.valueOf(System.currentTimeMillis()));
+            
+            // Add authentication token
+            if (AUTH_TOKEN != null && !AUTH_TOKEN.trim().isEmpty()) {
+                String bearerToken = "Bearer " + AUTH_TOKEN;
+                connection.setRequestProperty("Authorization", bearerToken);
+                connection.setRequestProperty("X-Auth-Token", AUTH_TOKEN);
+            } else {
+                System.err.println("AUTH_TOKEN is null or empty!");
+                return false;
+            }
+            
+            // Send request body if provided
+            if (payload != null && !payload.isEmpty()) {
+                try (OutputStream os = connection.getOutputStream();
+                     OutputStreamWriter writer = new OutputStreamWriter(os, StandardCharsets.UTF_8)) {
+                    writer.write(payload);
+                    writer.flush();
+                }
+            }
+            
+            // Get response
+            int responseCode = connection.getResponseCode();
+            String responseMessage = connection.getResponseMessage();
+            
+            // Handle response codes
+            if (responseCode >= 200 && responseCode < 300) {
+                // Success - read and process response
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(connection.getInputStream(), StandardCharsets.UTF_8))) {
+                    StringBuilder response = new StringBuilder();
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        response.append(line);
+                    }
+                    
+                    // Process heartbeat response (PRIORITY HANDLING)
+                    if (response.length() > 0) {
+                        processHeartbeatResponse(response.toString());
+                    }
+                }
+                return true;
+                
+            } else if (responseCode == 401) {
+                System.err.println("Authentication failed (401). Check auth token.");
+                return false;
+            } else if (responseCode == 403) {
+                System.err.println("Authorization failed (403). Agent may be inactive.");
+                return false;
+            } else {
+                System.err.println("HTTP Error " + responseCode + ": " + responseMessage);
+                return false;
+            }
+            
+        } finally {
+            if (connection != null) {
+                connection.disconnect();
+            }
+        }
+    }
+    
+    /**
+     * Process heartbeat response for configuration updates (PRIORITY)
+     * Heartbeat response has priority over agent.properties
+     */
+    private static void processHeartbeatResponse(String response) {
+        try {
+            System.out.println("Processing heartbeat response...");
+            
+            // Check for configuration updates in response
+            if (response.contains("\"config_update\":true") || response.contains("_interval")) {
+                System.out.println("Configuration update detected in heartbeat response");
+                
+                // Parse interval updates (heartbeat response has PRIORITY)
+                if (response.contains("heartbeat_interval")) {
+                    String intervalStr = extractJsonValue(response, "heartbeat_interval");
+                    if (intervalStr != null) {
+                        long newInterval = Long.parseLong(intervalStr) * 60000; // Convert minutes to ms
+                        serverIntervals.put("heartbeat_interval", newInterval);
+                        System.out.println("Heartbeat interval updated from server: " + intervalStr + " minutes");
+                    }
+                }
+                
+                if (response.contains("metrics_interval")) {
+                    String intervalStr = extractJsonValue(response, "metrics_interval");
+                    if (intervalStr != null) {
+                        long newInterval = Long.parseLong(intervalStr) * 60000;
+                        serverIntervals.put("metrics_interval", newInterval);
+                        System.out.println("Metrics interval updated from server: " + intervalStr + " minutes");
+                    }
+                }
+                
+                if (response.contains("logs_interval")) {
+                    String intervalStr = extractJsonValue(response, "logs_interval");
+                    if (intervalStr != null) {
+                        long newInterval = Long.parseLong(intervalStr) * 60000;
+                        serverIntervals.put("logs_interval", newInterval);
+                        System.out.println("Logs interval updated from server: " + intervalStr + " minutes");
+                    }
+                }
+                
+                // Mark configuration update received
+                configUpdateReceived = true;
+                lastConfigUpdate = System.currentTimeMillis();
+                System.out.println("Configuration update marked for processing");
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error processing heartbeat response: " + e.getMessage());
+        }
+    }
+    
+    /**
+     * Extract JSON value from response (simple parser for basic JSON)
+     */
+    private static String extractJsonValue(String json, String key) {
+        try {
+            String searchPattern = "\"" + key + "\":";
+            int startIndex = json.indexOf(searchPattern);
+            if (startIndex == -1) return null;
+            
+            startIndex += searchPattern.length();
+            
+            // Skip whitespace
+            while (startIndex < json.length() && Character.isWhitespace(json.charAt(startIndex))) {
+                startIndex++;
+            }
+            
+            int endIndex = startIndex;
+            
+            // Find end of value (comma, closing brace, or end of string)
+            while (endIndex < json.length()) {
+                char c = json.charAt(endIndex);
+                if (c == ',' || c == '}' || c == ']') break;
+                endIndex++;
+            }
+            
+            String value = json.substring(startIndex, endIndex).trim();
+            
+            // Remove quotes if present
+            if (value.startsWith("\"") && value.endsWith("\"")) {
+                value = value.substring(1, value.length() - 1);
+            }
+            
+            return value;
+            
+        } catch (Exception e) {
+            System.err.println("Error extracting JSON value for key " + key + ": " + e.getMessage());
+            return null;
+        }
+    }
+    
+    /**
+     * Test connectivity to all endpoints
+     */
+    private boolean testConnectivity() {
+        System.out.println("Testing connectivity to server endpoints...");
+        
+        boolean heartbeatOk = testEndpoint(HEARTBEAT_URL, "Heartbeat");
+        boolean metricsOk = testEndpoint(METRICS_URL, "Metrics");
+        boolean logsOk = testEndpoint(LOGS_URL, "Logs");
+        
+        if (heartbeatOk && metricsOk && logsOk) {
+            System.out.println("All endpoints are reachable");
+            return true;
+        } else {
+            System.err.println("Some endpoints are not reachable");
+            return false;
+        }
+    }
+    
+    private boolean testEndpoint(String endpointUrl, String endpointName) {
+        try {
+            URL url = new URL(endpointUrl);
+            HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+            
+            connection.setRequestMethod("GET");
+            connection.setConnectTimeout(10000);
+            connection.setReadTimeout(10000);
+            
+            // Add authentication headers
+            connection.setRequestProperty("User-Agent", "THB-DevOps-Agent/" + VERSION);
+            connection.setRequestProperty("X-Agent-UUID", AGENT_UUID);
+            connection.setRequestProperty("X-Agent-Name", AGENT_NAME);
+            connection.setRequestProperty("X-Client-UUID", CLIENT_UUID);
+            
+            if (AUTH_TOKEN != null && !AUTH_TOKEN.trim().isEmpty()) {
+                connection.setRequestProperty("Authorization", "Bearer " + AUTH_TOKEN);
+                connection.setRequestProperty("X-Auth-Token", AUTH_TOKEN);
+            }
+            
+            int responseCode = connection.getResponseCode();
+            connection.disconnect();
+            
+            if (responseCode >= 200 && responseCode < 500) {
+                System.out.println("    " + endpointName + " endpoint: OK (" + responseCode + ")");
+                return true;
+            } else {
+                System.err.println("    " + endpointName + " endpoint: HTTP " + responseCode);
+                return false;
+            }
+            
+        } catch (Exception e) {
+            System.err.println("    " + endpointName + " endpoint test failed: " + e.getMessage());
+            return false;
+        }
+    }
+    
+    /**
+     * Initialize enabled features from agent.properties
+     */
+    private void initializeEnabledFeatures() {
+        System.out.println("Initializing enabled features...");
+        
+        // Features are loaded from agent.properties in updateConfigFromProperties()
+        System.out.println("Features initialized: " + enabledFeatures.size() + " features enabled");
+        for (String feature : enabledFeatures) {
+            System.out.println("  - " + feature);
+        }
+    }
+    
+    /**
+     * Start feature services based on enabled features
+     */
+    private void startFeatureServices() {
+        System.out.println("Starting feature services...");
+        
+        for (String feature : enabledFeatures) {
+            try {
+                startFeatureService(feature);
+            } catch (Exception e) {
+                System.err.println("Failed to start feature service " + feature + ": " + e.getMessage());
+            }
+        }
+    }
+    
+    /**
+     * Start individual feature service
+     */
+    private void startFeatureService(String featureName) {
+        try {
+            System.out.println("Starting feature service: " + featureName);
+            
+            // Feature services use the static network connector
+            String className = "com.thb.devops.features." + getFeatureClassName(featureName);
+            Class<?> featureClass = Class.forName(className);
+            Object featureInstance = featureClass.newInstance();
+            
+            featureServices.put(featureName, featureInstance);
+            System.out.println("Feature service " + featureName + " started successfully");
+            
+        } catch (ClassNotFoundException e) {
+            System.err.println("Feature class not found for " + featureName + ": " + e.getMessage());
+        } catch (Exception e) {
+            System.err.println("Error starting feature service " + featureName + ": " + e.getMessage());
+        }
+    }
+    
+    /**
+     * Convert feature name to class name
+     */
+    private String getFeatureClassName(String featureName) {
+        // Convert snake_case to CamelCase
+        StringBuilder className = new StringBuilder();
+        boolean capitalize = true;
+        
+        for (char c : featureName.toCharArray()) {
+            if (c == '_') {
+                capitalize = true;
+            } else if (capitalize) {
+                className.append(Character.toUpperCase(c));
+                capitalize = false;
+            } else {
+                className.append(c);
+            }
+        }
+        
+        return className.toString();
+    }
+    
+    /**
+     * Send heartbeat using network connector
+     */
+    private void sendHeartbeat() {
+        try {
+            String payload = generateHeartbeatPayload();
+            boolean success = sendAuthenticatedRequest(HEARTBEAT_URL, payload, "POST");
+            
+            if (success) {
+                System.out.println("Heartbeat sent successfully");
+            } else {
+                System.err.println("Heartbeat failed");
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error sending heartbeat: " + e.getMessage());
+        }
+    }
+    
+    /**
+     * Send metrics using network connector
+     */
+    private void sendMetrics() {
+        try {
+            String payload = generateMetricsPayload();
+            boolean success = sendAuthenticatedRequest(METRICS_URL, payload, "POST");
+            
+            if (success) {
+                System.out.println("Metrics sent successfully");
+            } else {
+                System.err.println("Metrics failed");
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error sending metrics: " + e.getMessage());
+        }
+    }
+    
+    /**
+     * Send logs using network connector
+     */
+    private void sendLogs() {
+        try {
+            String payload = generateLogsPayload();
+            boolean success = sendAuthenticatedRequest(LOGS_URL, payload, "POST");
+            
+            if (success) {
+                System.out.println("Logs sent successfully");
+            } else {
+                System.err.println("Logs failed");
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error sending logs: " + e.getMessage());
+        }
+    }
+    
+    /**
+     * Generate heartbeat payload
+     */
+    private String generateHeartbeatPayload() {
+        StringBuilder payload = new StringBuilder();
+        payload.append("{");
+        payload.append("\"agent_uuid\":\"").append(AGENT_UUID).append("\",");
+        payload.append("\"agent_name\":\"").append(AGENT_NAME).append("\",");
+        payload.append("\"client_uuid\":\"").append(CLIENT_UUID).append("\",");
+        payload.append("\"status\":\"ONLINE\",");
+        payload.append("\"timestamp\":").append(System.currentTimeMillis()).append(",");
+        payload.append("\"features\":\"").append(String.join(",", enabledFeatures)).append("\",");
+        payload.append("\"system_info\":").append(getSystemInfo());
+        payload.append("}");
+        return payload.toString();
+    }
+    
+    /**
+     * Generate metrics payload
+     */
+    private String generateMetricsPayload() {
+        return "{\"agent_uuid\":\"" + AGENT_UUID + "\",\"metrics\":\"placeholder\"}";
+    }
+    
+    /**
+     * Generate logs payload
+     */
+    private String generateLogsPayload() {
+        return "{\"agent_uuid\":\"" + AGENT_UUID + "\",\"logs\":\"placeholder\"}";
+    }
+    
+    /**
+     * Get system information
+     */
+    private String getSystemInfo() {
+        try {
+            Runtime runtime = Runtime.getRuntime();
+            
+            StringBuilder info = new StringBuilder();
+            info.append("{");
+            info.append("\"os\":\"").append(System.getProperty("os.name")).append("\",");
+            info.append("\"java_version\":\"").append(System.getProperty("java.version")).append("\",");
+            info.append("\"processors\":").append(runtime.availableProcessors()).append(",");
+            info.append("\"max_memory\":").append(runtime.maxMemory());
+            info.append("}");
+            
+            return info.toString();
+        } catch (Exception e) {
+            return "{\"error\":\"" + e.getMessage() + "\"}";
+        }
+    }
+    
+    /**
+     * Perform periodic health check
+     */
+    private void performHealthCheck() {
+        // Basic health check implementation
+        System.out.println("Health check: Agent running, " + enabledFeatures.size() + " features active");
+    }
+    
+    /**
+     * Shutdown agent gracefully
+     */
+    private void shutdown() {
+        try {
+            System.out.println("Shutting down agent...");
+            running = false;
+            
+            // Cancel all scheduled tasks
+            for (Map.Entry<String, ScheduledFuture<?>> entry : scheduledTasks.entrySet()) {
+                entry.getValue().cancel(false);
+                System.out.println("Cancelled task: " + entry.getKey());
+            }
+            
+            // Shutdown scheduler
+            scheduler.shutdown();
+            try {
+                if (!scheduler.awaitTermination(10, TimeUnit.SECONDS)) {
+                    scheduler.shutdownNow();
+                }
+            } catch (InterruptedException e) {
+                scheduler.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+            
+            // Stop feature services
+            for (Map.Entry<String, Object> entry : featureServices.entrySet()) {
+                try {
+                    Object service = entry.getValue();
+                    if (service != null) {
+                        // Try to call stop method if it exists
+                        service.getClass().getMethod("stop").invoke(service);
+                        System.out.println("Stopped feature service: " + entry.getKey());
+                    }
+                } catch (Exception e) {
+                    System.err.println("Error stopping feature service " + entry.getKey() + ": " + e.getMessage());
+                }
+            }
+            
+            System.out.println("Agent shutdown complete");
+            
+        } catch (Exception e) {
+            System.err.println("Error during shutdown: " + e.getMessage());
+        }
+    }
+}

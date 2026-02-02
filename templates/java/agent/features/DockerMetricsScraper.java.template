@@ -1,0 +1,1036 @@
+package com.thb.devops.features;
+
+import com.thb.devops.THBDevOpsAgent;
+import java.io.*;
+import java.util.concurrent.*;
+import java.util.*;
+import java.util.regex.Pattern;
+import java.util.regex.Matcher;
+
+/**
+ * DockerMetricsScraper - Feature class for collecting Docker metrics
+ * Uses THBDevOpsAgent static network connector for all communications
+ * Collects comprehensive Docker container and system metrics
+ */
+public class DockerMetricsScraper {
+    private static final long DEFAULT_SCRAPING_INTERVAL_MS = 480000; // 8 minutes default
+    private volatile boolean isRunning = false;
+    private ScheduledExecutorService scheduler;
+    private String agentUuid;
+    private String serverUrl;
+    private long scrapingIntervalMs;
+    
+    // Docker tracking
+    private boolean dockerAvailable = false;
+    private final Map<String, DockerContainerStats> previousStats = new ConcurrentHashMap<>();
+    private long lastMetricsCollection = 0;
+    private int metricsCollectionCount = 0;
+    
+    public DockerMetricsScraper() {
+        // Load configuration from system properties
+        this.agentUuid = System.getProperty("agent.uuid", "unknown");
+        this.serverUrl = System.getProperty("server.url", "http://localhost:3000");
+        this.scrapingIntervalMs = Long.parseLong(
+            System.getProperty("feature.scrape_dockermetrics.interval.ms", 
+                              String.valueOf(DEFAULT_SCRAPING_INTERVAL_MS))
+        );
+        
+        // Check Docker availability
+        checkDockerAvailability();
+        
+        System.out.println("DockerMetricsScraper initialized:");
+        System.out.println("   Agent UUID: " + agentUuid);
+        System.out.println("   Server URL: " + serverUrl);
+        System.out.println("   Scraping interval: " + (scrapingIntervalMs / 60000) + " minutes");
+        System.out.println("   Docker available: " + dockerAvailable);
+        System.out.println("   Network connector: THBDevOpsAgent.sendAuthenticatedRequest");
+    }
+    
+    /**
+     * Start the Docker metrics scraping service
+     */
+    public void start() {
+        if (isRunning) {
+            System.out.println("DockerMetricsScraper is already running");
+            return;
+        }
+        
+        if (!dockerAvailable) {
+            System.err.println("Docker is not available, DockerMetricsScraper cannot start");
+            return;
+        }
+        
+        System.out.println("Starting DockerMetricsScraper...");
+        
+        scheduler = Executors.newSingleThreadScheduledExecutor();
+        isRunning = true;
+        
+        // Schedule Docker metrics collection task
+        scheduler.scheduleAtFixedRate(new Runnable() {
+            @Override
+            public void run() {
+                if (isRunning) {
+                    scrapeDockerMetrics();
+                }
+            }
+        }, 90000, scrapingIntervalMs, TimeUnit.MILLISECONDS); // 90 second initial delay
+        
+        System.out.println("DockerMetricsScraper started successfully");
+    }
+    
+    /**
+     * Stop the Docker metrics scraping service
+     */
+    public void stop() {
+        isRunning = false;
+        
+        if (scheduler != null && !scheduler.isShutdown()) {
+            scheduler.shutdown();
+            try {
+                if (!scheduler.awaitTermination(15, TimeUnit.SECONDS)) {
+                    scheduler.shutdownNow();
+                }
+                System.out.println("DockerMetricsScraper stopped");
+            } catch (InterruptedException e) {
+                scheduler.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+    
+    /**
+     * Check if Docker is available on the system
+     */
+    private void checkDockerAvailability() {
+        try {
+            Process process = Runtime.getRuntime().exec("docker --version");
+            int exitCode = process.waitFor();
+            
+            if (exitCode == 0) {
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(process.getInputStream()))) {
+                    String version = reader.readLine();
+                    System.out.println("Docker detected: " + version);
+                    dockerAvailable = true;
+                    
+                    // Test docker stats command availability
+                    testDockerStatsCommand();
+                }
+            } else {
+                System.out.println("Docker command failed with exit code: " + exitCode);
+                dockerAvailable = false;
+            }
+            
+        } catch (Exception e) {
+            System.out.println("Docker not available: " + e.getMessage());
+            dockerAvailable = false;
+        }
+    }
+    
+    /**
+     * Test docker stats command availability
+     */
+    private void testDockerStatsCommand() {
+        try {
+            ProcessBuilder pb = new ProcessBuilder("docker", "stats", "--no-stream", "--format", 
+                "table {{.Name}}\\t{{.CPUPerc}}\\t{{.MemUsage}}");
+            Process process = pb.start();
+            int exitCode = process.waitFor();
+            
+            if (exitCode != 0) {
+                System.out.println("docker stats command test failed, metrics may be limited");
+            }
+            
+        } catch (Exception e) {
+            System.out.println("docker stats command test error: " + e.getMessage());
+        }
+    }
+    
+    /**
+     * Scrape comprehensive Docker metrics
+     */
+    private void scrapeDockerMetrics() {
+        try {
+            System.out.println("Scraping Docker metrics...");
+            
+            long startTime = System.currentTimeMillis();
+            
+            // Collect all Docker metrics
+            Map<String, Object> metrics = new HashMap<>();
+            
+            // 1. System-level Docker metrics
+            metrics.put("system", collectDockerSystemMetrics());
+            
+            // 2. Container metrics
+            metrics.put("containers", collectContainerMetrics());
+            
+            // 3. Image metrics
+            metrics.put("images", collectImageMetrics());
+            
+            // 4. Volume metrics
+            metrics.put("volumes", collectVolumeMetrics());
+            
+            // 5. Network metrics
+            metrics.put("networks", collectNetworkMetrics());
+            
+            // 6. Resource usage metrics
+            metrics.put("resources", collectResourceMetrics());
+            
+            long collectionTime = System.currentTimeMillis() - startTime;
+            
+            // Generate and send payload
+            String payload = generateDockerMetricsPayload(metrics, collectionTime);
+            String metricsEndpoint = serverUrl + "/api/metrics/" + agentUuid;
+            
+            // Use static method from THBDevOpsAgent
+            boolean success = THBDevOpsAgent.sendAuthenticatedRequest(metricsEndpoint, payload);
+            
+            if (success) {
+                System.out.println("Docker metrics sent successfully (collection took " + collectionTime + "ms)");
+                lastMetricsCollection = System.currentTimeMillis();
+                metricsCollectionCount++;
+            } else {
+                System.err.println("Failed to send Docker metrics");
+                handleSendFailure();
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error scraping Docker metrics: " + e.getMessage());
+            handleScrapingError(e);
+        }
+    }
+    
+    /**
+     * Collect Docker system-level metrics
+     */
+    private Map<String, Object> collectDockerSystemMetrics() {
+        Map<String, Object> systemMetrics = new HashMap<>();
+        
+        try {
+            // Docker version info
+            systemMetrics.put("docker_version", getDockerVersion());
+            
+            // Docker info
+            Map<String, Object> dockerInfo = getDockerInfo();
+            systemMetrics.putAll(dockerInfo);
+            
+        } catch (Exception e) {
+            systemMetrics.put("error", e.getMessage());
+        }
+        
+        return systemMetrics;
+    }
+    
+    /**
+     * Get Docker version information
+     */
+    private String getDockerVersion() {
+        try {
+            Process process = Runtime.getRuntime().exec("docker --version");
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream()))) {
+                return reader.readLine();
+            }
+        } catch (Exception e) {
+            return "unknown";
+        }
+    }
+    
+    /**
+     * Get Docker system information
+     */
+    private Map<String, Object> getDockerInfo() {
+        Map<String, Object> info = new HashMap<>();
+        
+        try {
+            ProcessBuilder pb = new ProcessBuilder("docker", "info", "--format", 
+                "Containers: {{.Containers}}|Running: {{.ContainersRunning}}|Paused: {{.ContainersPaused}}|Stopped: {{.ContainersStopped}}|Images: {{.Images}}");
+            Process process = pb.start();
+            
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream()))) {
+                
+                String line = reader.readLine();
+                if (line != null) {
+                    String[] parts = line.split("\\|");
+                    for (String part : parts) {
+                        String[] keyValue = part.split(": ");
+                        if (keyValue.length == 2) {
+                            try {
+                                info.put(keyValue[0].toLowerCase().replace(" ", "_"), 
+                                        Integer.parseInt(keyValue[1]));
+                            } catch (NumberFormatException e) {
+                                info.put(keyValue[0].toLowerCase().replace(" ", "_"), keyValue[1]);
+                            }
+                        }
+                    }
+                }
+            }
+            
+        } catch (Exception e) {
+            info.put("error", e.getMessage());
+        }
+        
+        return info;
+    }
+    
+    /**
+     * Collect container-specific metrics
+     */
+    private Map<String, Object> collectContainerMetrics() {
+        Map<String, Object> containerMetrics = new HashMap<>();
+        
+        try {
+            List<DockerContainer> containers = getRunningContainers();
+            
+            Map<String, Object> summary = new HashMap<>();
+            summary.put("total_running", containers.size());
+            summary.put("collection_timestamp", System.currentTimeMillis());
+            
+            // Collect detailed stats for each container
+            Map<String, Object> containerDetails = new HashMap<>();
+            
+            for (DockerContainer container : containers) {
+                try {
+                    DockerContainerStats stats = getContainerStats(container);
+                    if (stats != null) {
+                        containerDetails.put(container.getName(), stats.toMap());
+                    }
+                } catch (Exception e) {
+                    Map<String, Object> errorInfo = new HashMap<>();
+                    errorInfo.put("error", e.getMessage());
+                    containerDetails.put(container.getName(), errorInfo);
+                }
+            }
+            
+            containerMetrics.put("summary", summary);
+            containerMetrics.put("details", containerDetails);
+            
+        } catch (Exception e) {
+            containerMetrics.put("error", e.getMessage());
+        }
+        
+        return containerMetrics;
+    }
+    
+    /**
+     * Get list of running Docker containers
+     */
+    private List<DockerContainer> getRunningContainers() {
+        List<DockerContainer> containers = new ArrayList<>();
+        
+        try {
+            ProcessBuilder pb = new ProcessBuilder("docker", "ps", "--format", 
+                "{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}|{{.Ports}}");
+            Process process = pb.start();
+            
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream()))) {
+                
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    String[] parts = line.split("\\|");
+                    if (parts.length >= 4) {
+                        DockerContainer container = new DockerContainer();
+                        container.setId(parts[0].trim());
+                        container.setName(parts[1].trim());
+                        container.setImage(parts[2].trim());
+                        container.setStatus(parts[3].trim());
+                        container.setPorts(parts.length > 4 ? parts[4].trim() : "");
+                        
+                        containers.add(container);
+                    }
+                }
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error getting running containers: " + e.getMessage());
+        }
+        
+        return containers;
+    }
+    
+    /**
+     * Get detailed stats for a specific container
+     */
+    private DockerContainerStats getContainerStats(DockerContainer container) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder("docker", "stats", container.getId(), 
+                "--no-stream", "--format", 
+                "{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}|{{.NetIO}}|{{.BlockIO}}|{{.PIDs}}");
+            Process process = pb.start();
+            
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream()))) {
+                
+                String line = reader.readLine();
+                if (line != null) {
+                    return parseContainerStats(container, line);
+                }
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error getting stats for container " + 
+                container.getName() + ": " + e.getMessage());
+        }
+        
+        return null;
+    }
+    
+    /**
+     * Parse container stats from docker stats output
+     */
+    private DockerContainerStats parseContainerStats(DockerContainer container, String statsLine) {
+        try {
+            String[] parts = statsLine.split("\\|");
+            if (parts.length >= 6) {
+                DockerContainerStats stats = new DockerContainerStats();
+                stats.setContainerId(container.getId());
+                stats.setContainerName(container.getName());
+                stats.setTimestamp(System.currentTimeMillis());
+                
+                // Parse CPU percentage
+                stats.setCpuPercent(parsePercentage(parts[0]));
+                
+                // Parse memory usage
+                parseMemoryUsage(stats, parts[1]);
+                stats.setMemoryPercent(parsePercentage(parts[2]));
+                
+                // Parse network I/O
+                parseNetworkIO(stats, parts[3]);
+                
+                // Parse block I/O
+                parseBlockIO(stats, parts[4]);
+                
+                // Parse PIDs
+                stats.setPids(parseInteger(parts[5]));
+                
+                return stats;
+            }
+        } catch (Exception e) {
+            System.err.println("Error parsing container stats: " + e.getMessage());
+        }
+        
+        return null;
+    }
+    
+    /**
+     * Parse percentage value
+     */
+    private double parsePercentage(String percentStr) {
+        try {
+            return Double.parseDouble(percentStr.replace("%", "").trim());
+        } catch (Exception e) {
+            return 0.0;
+        }
+    }
+    
+    /**
+     * Parse integer value
+     */
+    private int parseInteger(String intStr) {
+        try {
+            return Integer.parseInt(intStr.trim());
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+    
+    /**
+     * Parse memory usage (e.g., "1.5GiB / 2GiB")
+     */
+    private void parseMemoryUsage(DockerContainerStats stats, String memoryStr) {
+        try {
+            String[] parts = memoryStr.split(" / ");
+            if (parts.length == 2) {
+                stats.setMemoryUsed(parseByteSize(parts[0].trim()));
+                stats.setMemoryLimit(parseByteSize(parts[1].trim()));
+            }
+        } catch (Exception e) {
+            stats.setMemoryUsed(0L);
+            stats.setMemoryLimit(0L);
+        }
+    }
+    
+    /**
+     * Parse network I/O (e.g., "1.2MB / 856KB")
+     */
+    private void parseNetworkIO(DockerContainerStats stats, String networkStr) {
+        try {
+            String[] parts = networkStr.split(" / ");
+            if (parts.length == 2) {
+                stats.setNetworkRx(parseByteSize(parts[0].trim()));
+                stats.setNetworkTx(parseByteSize(parts[1].trim()));
+            }
+        } catch (Exception e) {
+            stats.setNetworkRx(0L);
+            stats.setNetworkTx(0L);
+        }
+    }
+    
+    /**
+     * Parse block I/O (e.g., "5.6MB / 0B")
+     */
+    private void parseBlockIO(DockerContainerStats stats, String blockStr) {
+        try {
+            String[] parts = blockStr.split(" / ");
+            if (parts.length == 2) {
+                stats.setBlockRead(parseByteSize(parts[0].trim()));
+                stats.setBlockWrite(parseByteSize(parts[1].trim()));
+            }
+        } catch (Exception e) {
+            stats.setBlockRead(0L);
+            stats.setBlockWrite(0L);
+        }
+    }
+    
+    /**
+     * Parse byte size with units (e.g., "1.5GiB", "256MB")
+     */
+    private long parseByteSize(String sizeStr) {
+        try {
+            sizeStr = sizeStr.trim().toUpperCase();
+            
+            if (sizeStr.equals("0B") || sizeStr.equals("0")) {
+                return 0L;
+            }
+            
+            Pattern pattern = Pattern.compile("([0-9.]+)([A-Z]+)");
+            Matcher matcher = pattern.matcher(sizeStr);
+            
+            if (matcher.matches()) {
+                double value = Double.parseDouble(matcher.group(1));
+                String unit = matcher.group(2);
+                
+                switch (unit) {
+                    case "B": return (long) value;
+                    case "KB": case "K": return (long) (value * 1024);
+                    case "MB": case "M": return (long) (value * 1024 * 1024);
+                    case "GB": case "G": return (long) (value * 1024 * 1024 * 1024);
+                    case "TB": case "T": return (long) (value * 1024L * 1024 * 1024 * 1024);
+                    case "KIB": return (long) (value * 1024);
+                    case "MIB": return (long) (value * 1024 * 1024);
+                    case "GIB": return (long) (value * 1024 * 1024 * 1024);
+                    case "TIB": return (long) (value * 1024L * 1024 * 1024 * 1024);
+                    default: return (long) value;
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("Error parsing byte size '" + sizeStr + "': " + e.getMessage());
+        }
+        
+        return 0L;
+    }
+    
+    /**
+     * Collect Docker image metrics
+     */
+    private Map<String, Object> collectImageMetrics() {
+        Map<String, Object> imageMetrics = new HashMap<>();
+        
+        try {
+            ProcessBuilder pb = new ProcessBuilder("docker", "images", "--format", 
+                "{{.Repository}}:{{.Tag}}|{{.ID}}|{{.Size}}");
+            Process process = pb.start();
+            
+            int totalImages = 0;
+            long totalSize = 0;
+            Map<String, Object> imageDetails = new HashMap<>();
+            
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream()))) {
+                
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    String[] parts = line.split("\\|");
+                    if (parts.length >= 3) {
+                        totalImages++;
+                        
+                        Map<String, Object> imageInfo = new HashMap<>();
+                        imageInfo.put("id", parts[1].trim());
+                        imageInfo.put("size", parts[2].trim());
+                        
+                        long sizeBytes = parseByteSize(parts[2].trim());
+                        totalSize += sizeBytes;
+                        imageInfo.put("size_bytes", sizeBytes);
+                        
+                        imageDetails.put(parts[0].trim(), imageInfo);
+                    }
+                }
+            }
+            
+            imageMetrics.put("total_count", totalImages);
+            imageMetrics.put("total_size_bytes", totalSize);
+            imageMetrics.put("images", imageDetails);
+            
+        } catch (Exception e) {
+            imageMetrics.put("error", e.getMessage());
+        }
+        
+        return imageMetrics;
+    }
+    
+    /**
+     * Collect Docker volume metrics
+     */
+    private Map<String, Object> collectVolumeMetrics() {
+        Map<String, Object> volumeMetrics = new HashMap<>();
+        
+        try {
+            ProcessBuilder pb = new ProcessBuilder("docker", "volume", "ls", "--format", 
+                "{{.Name}}|{{.Driver}}");
+            Process process = pb.start();
+            
+            int totalVolumes = 0;
+            Map<String, Object> volumeDetails = new HashMap<>();
+            
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream()))) {
+                
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    String[] parts = line.split("\\|");
+                    if (parts.length >= 2) {
+                        totalVolumes++;
+                        
+                        Map<String, Object> volumeInfo = new HashMap<>();
+                        volumeInfo.put("driver", parts[1].trim());
+                        volumeDetails.put(parts[0].trim(), volumeInfo);
+                    }
+                }
+            }
+            
+            volumeMetrics.put("total_count", totalVolumes);
+            volumeMetrics.put("volumes", volumeDetails);
+            
+        } catch (Exception e) {
+            volumeMetrics.put("error", e.getMessage());
+        }
+        
+        return volumeMetrics;
+    }
+    
+    /**
+     * Collect Docker network metrics
+     */
+    private Map<String, Object> collectNetworkMetrics() {
+        Map<String, Object> networkMetrics = new HashMap<>();
+        
+        try {
+            ProcessBuilder pb = new ProcessBuilder("docker", "network", "ls", "--format", 
+                "{{.Name}}|{{.Driver}}|{{.Scope}}");
+            Process process = pb.start();
+            
+            int totalNetworks = 0;
+            Map<String, Object> networkDetails = new HashMap<>();
+            
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream()))) {
+                
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    String[] parts = line.split("\\|");
+                    if (parts.length >= 3) {
+                        totalNetworks++;
+                        
+                        Map<String, Object> networkInfo = new HashMap<>();
+                        networkInfo.put("driver", parts[1].trim());
+                        networkInfo.put("scope", parts[2].trim());
+                        networkDetails.put(parts[0].trim(), networkInfo);
+                    }
+                }
+            }
+            
+            networkMetrics.put("total_count", totalNetworks);
+            networkMetrics.put("networks", networkDetails);
+            
+        } catch (Exception e) {
+            networkMetrics.put("error", e.getMessage());
+        }
+        
+        return networkMetrics;
+    }
+    
+    /**
+     * Collect overall Docker resource metrics
+     */
+    private Map<String, Object> collectResourceMetrics() {
+        Map<String, Object> resourceMetrics = new HashMap<>();
+        
+        try {
+            // Aggregate container resource usage
+            List<DockerContainer> containers = getRunningContainers();
+            
+            double totalCpuPercent = 0.0;
+            long totalMemoryUsed = 0L;
+            long totalMemoryLimit = 0L;
+            long totalNetworkRx = 0L;
+            long totalNetworkTx = 0L;
+            long totalBlockRead = 0L;
+            long totalBlockWrite = 0L;
+            int totalPids = 0;
+            
+            int statsCollected = 0;
+            
+            for (DockerContainer container : containers) {
+                try {
+                    DockerContainerStats stats = getContainerStats(container);
+                    if (stats != null) {
+                        totalCpuPercent += stats.getCpuPercent();
+                        totalMemoryUsed += stats.getMemoryUsed();
+                        totalMemoryLimit += stats.getMemoryLimit();
+                        totalNetworkRx += stats.getNetworkRx();
+                        totalNetworkTx += stats.getNetworkTx();
+                        totalBlockRead += stats.getBlockRead();
+                        totalBlockWrite += stats.getBlockWrite();
+                        totalPids += stats.getPids();
+                        statsCollected++;
+                    }
+                } catch (Exception e) {
+                    // Continue with other containers
+                }
+            }
+            
+            resourceMetrics.put("total_cpu_percent", totalCpuPercent);
+            resourceMetrics.put("avg_cpu_percent", statsCollected > 0 ? totalCpuPercent / statsCollected : 0.0);
+            resourceMetrics.put("total_memory_used_bytes", totalMemoryUsed);
+            resourceMetrics.put("total_memory_limit_bytes", totalMemoryLimit);
+            resourceMetrics.put("memory_usage_percent", totalMemoryLimit > 0 ? 
+                (double) totalMemoryUsed / totalMemoryLimit * 100.0 : 0.0);
+            resourceMetrics.put("total_network_rx_bytes", totalNetworkRx);
+            resourceMetrics.put("total_network_tx_bytes", totalNetworkTx);
+            resourceMetrics.put("total_network_bytes", totalNetworkRx + totalNetworkTx);
+            resourceMetrics.put("total_block_read_bytes", totalBlockRead);
+            resourceMetrics.put("total_block_write_bytes", totalBlockWrite);
+            resourceMetrics.put("total_block_io_bytes", totalBlockRead + totalBlockWrite);
+            resourceMetrics.put("total_pids", totalPids);
+            resourceMetrics.put("containers_with_stats", statsCollected);
+            resourceMetrics.put("containers_total", containers.size());
+            
+        } catch (Exception e) {
+            resourceMetrics.put("error", e.getMessage());
+        }
+        
+        return resourceMetrics;
+    }
+    
+    /**
+     * Generate JSON payload for Docker metrics data
+     */
+    private String generateDockerMetricsPayload(Map<String, Object> metrics, long collectionTime) {
+        try {
+            StringBuilder payload = new StringBuilder();
+            payload.append("{");
+            payload.append("\"agent_uuid\":\"").append(agentUuid).append("\",");
+            payload.append("\"timestamp\":").append(System.currentTimeMillis()).append(",");
+            payload.append("\"metric_type\":\"docker_metrics\",");
+            payload.append("\"collection_time_ms\":").append(collectionTime).append(",");
+            payload.append("\"collection_count\":").append(metricsCollectionCount).append(",");
+            payload.append("\"scraping_interval_ms\":").append(scrapingIntervalMs).append(",");
+            payload.append("\"docker_available\":").append(dockerAvailable).append(",");
+            payload.append("\"metrics\":");
+            
+            // Convert metrics to JSON
+            payload.append(mapToJson(metrics));
+            
+            payload.append("}");
+            
+            return payload.toString();
+            
+        } catch (Exception e) {
+            System.err.println("Error generating Docker metrics payload: " + e.getMessage());
+            return "{\"agent_uuid\":\"" + agentUuid + "\",\"error\":\"" + e.getMessage() + "\"}";
+        }
+    }
+    
+    /**
+     * Simple JSON converter for metrics map
+     */
+    private String mapToJson(Object obj) {
+        if (obj == null) return "null";
+        
+        if (obj instanceof String) {
+            return "\"" + escapeJson((String) obj) + "\"";
+        }
+        
+        if (obj instanceof Number || obj instanceof Boolean) {
+            return obj.toString();
+        }
+        
+        if (obj instanceof Map) {
+            Map<?, ?> map = (Map<?, ?>) obj;
+            StringBuilder json = new StringBuilder("{");
+            boolean first = true;
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (!first) json.append(",");
+                json.append("\"").append(entry.getKey()).append("\":");
+                json.append(mapToJson(entry.getValue()));
+                first = false;
+            }
+            json.append("}");
+            return json.toString();
+        }
+        
+        if (obj instanceof List) {
+            List<?> list = (List<?>) obj;
+            StringBuilder json = new StringBuilder("[");
+            boolean first = true;
+            for (Object item : list) {
+                if (!first) json.append(",");
+                json.append(mapToJson(item));
+                first = false;
+            }
+            json.append("]");
+            return json.toString();
+        }
+        
+        return "\"" + escapeJson(obj.toString()) + "\"";
+    }
+    
+    /**
+     * Escape JSON string
+     */
+    private String escapeJson(String input) {
+        if (input == null) return "";
+        return input.replace("\\", "\\\\")
+                   .replace("\"", "\\\"")
+                   .replace("\n", "\\n")
+                   .replace("\r", "\\r")
+                   .replace("\t", "\\t");
+    }
+    
+    /**
+     * Handle send failure
+     */
+    private void handleSendFailure() {
+        System.err.println("DockerMetricsScraper: Failed to send metrics, will retry next cycle");
+        
+        // Could implement:
+        // 1. Retry logic with exponential backoff
+        // 2. Local metrics storage
+        // 3. Alternative endpoints
+        // 4. Metrics aggregation
+    }
+    
+    /**
+     * Handle scraping error
+     */
+    private void handleScrapingError(Exception e) {
+        System.err.println("DockerMetricsScraper: Scraping error: " + e.getMessage());
+        
+        // Check if Docker is still available
+        if (e.getMessage().contains("docker") || e.getMessage().contains("Docker")) {
+            System.out.println("Rechecking Docker availability...");
+            checkDockerAvailability();
+            
+            if (!dockerAvailable && isRunning) {
+                System.err.println("Docker is no longer available, stopping DockerMetricsScraper");
+                stop();
+            }
+        }
+    }
+    
+    /**
+     * Check if service is running
+     */
+    public boolean isRunning() {
+        return isRunning && dockerAvailable;
+    }
+    
+    /**
+     * Get service status information
+     */
+    public String getStatus() {
+        if (!dockerAvailable) return "STOPPED (Docker not available)";
+        if (!isRunning) return "STOPPED";
+        
+        long timeSinceLastCollection = System.currentTimeMillis() - lastMetricsCollection;
+        return "RUNNING (last collection: " + (timeSinceLastCollection / 1000) + "s ago, " +
+               "collections: " + metricsCollectionCount + ")";
+    }
+    
+    /**
+     * Get Docker service statistics
+     */
+    public Map<String, Object> getStatistics() {
+        Map<String, Object> stats = new HashMap<>();
+        stats.put("running", isRunning());
+        stats.put("docker_available", dockerAvailable);
+        stats.put("scraping_interval_minutes", scrapingIntervalMs / 60000);
+        stats.put("collection_count", metricsCollectionCount);
+        stats.put("last_collection_time", lastMetricsCollection);
+        
+        // Get current container count
+        try {
+            List<DockerContainer> containers = getRunningContainers();
+            stats.put("current_running_containers", containers.size());
+        } catch (Exception e) {
+            stats.put("current_running_containers", "error: " + e.getMessage());
+        }
+        
+        return stats;
+    }
+    
+    /**
+     * Update configuration from properties
+     */
+    public void updateConfiguration(long newIntervalMs) {
+        if (newIntervalMs != scrapingIntervalMs && newIntervalMs > 0) {
+            System.out.println("DockerMetricsScraper: Updating scraping interval from " + 
+                (scrapingIntervalMs/60000) + " to " + (newIntervalMs/60000) + " minutes");
+            
+            this.scrapingIntervalMs = newIntervalMs;
+            
+            // Restart with new interval if running
+            if (isRunning) {
+                stop();
+                try {
+                    Thread.sleep(2000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                start();
+            }
+        }
+    }
+    
+    /**
+     * Force metrics collection (for testing or immediate collection)
+     */
+    public void forceCollection() {
+        if (isRunning && dockerAvailable) {
+            System.out.println("Forcing Docker metrics collection...");
+            scrapeDockerMetrics();
+        } else {
+            System.err.println("Cannot force collection: service not running or Docker not available");
+        }
+    }
+    
+    /**
+     * Docker Container data class
+     */
+    public static class DockerContainer {
+        private String id;
+        private String name;
+        private String image;
+        private String status;
+        private String ports;
+        
+        // Getters and setters
+        public String getId() { return id; }
+        public void setId(String id) { this.id = id; }
+        
+        public String getName() { return name; }
+        public void setName(String name) { this.name = name; }
+        
+        public String getImage() { return image; }
+        public void setImage(String image) { this.image = image; }
+        
+        public String getStatus() { return status; }
+        public void setStatus(String status) { this.status = status; }
+        
+        public String getPorts() { return ports; }
+        public void setPorts(String ports) { this.ports = ports; }
+        
+        @Override
+        public String toString() {
+            return "DockerContainer{id='" + id + "', name='" + name + "', image='" + image + "', status='" + status + "'}";
+        }
+    }
+    
+    /**
+     * Docker Container Stats data class
+     */
+    public static class DockerContainerStats {
+        private String containerId;
+        private String containerName;
+        private long timestamp;
+        private double cpuPercent;
+        private long memoryUsed;
+        private long memoryLimit;
+        private double memoryPercent;
+        private long networkRx;
+        private long networkTx;
+        private long blockRead;
+        private long blockWrite;
+        private int pids;
+        
+        // Getters and setters
+        public String getContainerId() { return containerId; }
+        public void setContainerId(String containerId) { this.containerId = containerId; }
+        
+        public String getContainerName() { return containerName; }
+        public void setContainerName(String containerName) { this.containerName = containerName; }
+        
+        public long getTimestamp() { return timestamp; }
+        public void setTimestamp(long timestamp) { this.timestamp = timestamp; }
+        
+        public double getCpuPercent() { return cpuPercent; }
+        public void setCpuPercent(double cpuPercent) { this.cpuPercent = cpuPercent; }
+        
+        public long getMemoryUsed() { return memoryUsed; }
+        public void setMemoryUsed(long memoryUsed) { this.memoryUsed = memoryUsed; }
+        
+        public long getMemoryLimit() { return memoryLimit; }
+        public void setMemoryLimit(long memoryLimit) { this.memoryLimit = memoryLimit; }
+        
+        public double getMemoryPercent() { return memoryPercent; }
+        public void setMemoryPercent(double memoryPercent) { this.memoryPercent = memoryPercent; }
+        
+        public long getNetworkRx() { return networkRx; }
+        public void setNetworkRx(long networkRx) { this.networkRx = networkRx; }
+        
+        public long getNetworkTx() { return networkTx; }
+        public void setNetworkTx(long networkTx) { this.networkTx = networkTx; }
+        
+        public long getBlockRead() { return blockRead; }
+        public void setBlockRead(long blockRead) { this.blockRead = blockRead; }
+        
+        public long getBlockWrite() { return blockWrite; }
+        public void setBlockWrite(long blockWrite) { this.blockWrite = blockWrite; }
+        
+        public int getPids() { return pids; }
+        public void setPids(int pids) { this.pids = pids; }
+        
+        /**
+         * Convert stats to map for JSON serialization
+         */
+        public Map<String, Object> toMap() {
+            Map<String, Object> map = new HashMap<>();
+            map.put("container_id", containerId);
+            map.put("container_name", containerName);
+            map.put("timestamp", timestamp);
+            map.put("cpu_percent", cpuPercent);
+            map.put("memory_used_bytes", memoryUsed);
+            map.put("memory_limit_bytes", memoryLimit);
+            map.put("memory_percent", memoryPercent);
+            map.put("memory_usage_mb", memoryUsed / (1024 * 1024)); // Convert to MB
+            map.put("memory_limit_mb", memoryLimit / (1024 * 1024)); // Convert to MB
+            map.put("network_rx_bytes", networkRx);
+            map.put("network_tx_bytes", networkTx);
+            map.put("network_total_bytes", networkRx + networkTx);
+            map.put("network_rx_mb", networkRx / (1024 * 1024)); // Convert to MB
+            map.put("network_tx_mb", networkTx / (1024 * 1024)); // Convert to MB
+            map.put("block_read_bytes", blockRead);
+            map.put("block_write_bytes", blockWrite);
+            map.put("block_total_bytes", blockRead + blockWrite);
+            map.put("block_read_mb", blockRead / (1024 * 1024)); // Convert to MB
+            map.put("block_write_mb", blockWrite / (1024 * 1024)); // Convert to MB
+            map.put("pids", pids);
+            return map;
+        }
+        
+        @Override
+        public String toString() {
+            return "DockerContainerStats{" +
+                   "containerName='" + containerName + '\'' +
+                   ", cpuPercent=" + cpuPercent +
+                   ", memoryPercent=" + memoryPercent +
+                   ", memoryUsed=" + (memoryUsed / (1024 * 1024)) + "MB" +
+                   ", networkRx=" + (networkRx / (1024 * 1024)) + "MB" +
+                   ", networkTx=" + (networkTx / (1024 * 1024)) + "MB" +
+                   ", pids=" + pids +
+                   '}';
+        }
+    }
+}

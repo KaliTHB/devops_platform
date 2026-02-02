@@ -1,0 +1,591 @@
+package com.thb.devops.features;
+
+import com.thb.devops.THBDevOpsAgent;
+import java.io.*;
+import java.util.concurrent.*;
+import java.util.*;
+import java.lang.management.*;
+import java.nio.file.*;
+
+/**
+ * NodeMetricsScraper - Feature class for collecting system metrics
+ * Uses THBDevOpsAgent static network connector for all communications
+ * Collects comprehensive system, JVM, and performance metrics
+ */
+public class NodeMetricsScraper {
+    private static final long DEFAULT_SCRAPING_INTERVAL_MS = 600000; // 10 minutes default
+    private volatile boolean isRunning = false;
+    private ScheduledExecutorService scheduler;
+    private String agentUuid;
+    private String serverUrl;
+    private long scrapingIntervalMs;
+    
+    // Metrics tracking
+    private final Map<String, Double> previousMetrics = new ConcurrentHashMap<>();
+    private long lastMetricsCollection = 0;
+    private int metricsCollectionCount = 0;
+    
+    // JMX Beans
+    private final OperatingSystemMXBean osBean;
+    private final MemoryMXBean memoryBean;
+    private final RuntimeMXBean runtimeBean;
+    private final List<GarbageCollectorMXBean> gcBeans;
+    
+    public NodeMetricsScraper() {
+        // Load configuration from system properties
+        this.agentUuid = System.getProperty("agent.uuid", "unknown");
+        this.serverUrl = System.getProperty("server.url", "http://localhost:3000");
+        this.scrapingIntervalMs = Long.parseLong(
+            System.getProperty("feature.scrape_nodemetrics.interval.ms", 
+                              String.valueOf(DEFAULT_SCRAPING_INTERVAL_MS))
+        );
+        
+        // Initialize JMX beans
+        this.osBean = ManagementFactory.getOperatingSystemMXBean();
+        this.memoryBean = ManagementFactory.getMemoryMXBean();
+        this.runtimeBean = ManagementFactory.getRuntimeMXBean();
+        this.gcBeans = ManagementFactory.getGarbageCollectorMXBeans();
+        
+        System.out.println("NodeMetricsScraper initialized:");
+        System.out.println("   Agent UUID: " + agentUuid);
+        System.out.println("   Server URL: " + serverUrl);
+        System.out.println("   Scraping interval: " + (scrapingIntervalMs / 60000) + " minutes");
+        System.out.println("   Network connector: THBDevOpsAgent.sendAuthenticatedRequest");
+    }
+    
+    /**
+     * Start the metrics scraping service
+     */
+    public void start() {
+        if (isRunning) {
+            System.out.println("NodeMetricsScraper is already running");
+            return;
+        }
+        
+        System.out.println("Starting NodeMetricsScraper...");
+        
+        scheduler = Executors.newSingleThreadScheduledExecutor();
+        isRunning = true;
+        
+        // Schedule metrics collection task
+        scheduler.scheduleAtFixedRate(new Runnable() {
+            @Override
+            public void run() {
+                if (isRunning) {
+                    scrapeMetrics();
+                }
+            }
+        }, 60000, scrapingIntervalMs, TimeUnit.MILLISECONDS); // 1 minute initial delay
+        
+        System.out.println("NodeMetricsScraper started successfully");
+    }
+    
+    /**
+     * Stop the metrics scraping service
+     */
+    public void stop() {
+        isRunning = false;
+        
+        if (scheduler != null && !scheduler.isShutdown()) {
+            scheduler.shutdown();
+            try {
+                if (!scheduler.awaitTermination(10, TimeUnit.SECONDS)) {
+                    scheduler.shutdownNow();
+                }
+                System.out.println("NodeMetricsScraper stopped");
+            } catch (InterruptedException e) {
+                scheduler.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+    
+    /**
+     * Scrape comprehensive system metrics
+     */
+    private void scrapeMetrics() {
+        try {
+            System.out.println("Scraping node metrics...");
+            
+            long startTime = System.currentTimeMillis();
+            
+            // Collect all metrics
+            Map<String, Object> metrics = new HashMap<>();
+            
+            // 1. System metrics
+            metrics.put("system", collectSystemMetrics());
+            
+            // 2. JVM metrics
+            metrics.put("jvm", collectJVMMetrics());
+            
+            // 3. Memory metrics
+            metrics.put("memory", collectMemoryMetrics());
+            
+            // 4. CPU metrics
+            metrics.put("cpu", collectCPUMetrics());
+            
+            // 5. Disk metrics
+            metrics.put("disk", collectDiskMetrics());
+            
+            // 6. Network metrics (basic)
+            metrics.put("network", collectNetworkMetrics());
+            
+            // 7. Performance metrics
+            metrics.put("performance", collectPerformanceMetrics());
+            
+            long collectionTime = System.currentTimeMillis() - startTime;
+            
+            // Generate and send payload
+            String payload = generateMetricsPayload(metrics, collectionTime);
+            String metricsEndpoint = serverUrl + "/api/metrics/" + agentUuid;
+            
+            // Use static method from THBDevOpsAgent
+            boolean success = THBDevOpsAgent.sendAuthenticatedRequest(metricsEndpoint, payload);
+            
+            if (success) {
+                System.out.println("Node metrics sent successfully (collection took " + collectionTime + "ms)");
+                lastMetricsCollection = System.currentTimeMillis();
+                metricsCollectionCount++;
+            } else {
+                System.err.println("Failed to send node metrics");
+                handleSendFailure();
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error scraping metrics: " + e.getMessage());
+            handleScrapingError(e);
+        }
+    }
+    
+    /**
+     * Collect system-level metrics
+     */
+    private Map<String, Object> collectSystemMetrics() {
+        Map<String, Object> systemMetrics = new HashMap<>();
+        
+        try {
+            // Basic system information
+            systemMetrics.put("os_name", System.getProperty("os.name"));
+            systemMetrics.put("os_version", System.getProperty("os.version"));
+            systemMetrics.put("os_arch", System.getProperty("os.arch"));
+            systemMetrics.put("available_processors", osBean.getAvailableProcessors());
+            systemMetrics.put("system_load_average", osBean.getSystemLoadAverage());
+            
+            // Uptime
+            systemMetrics.put("uptime_ms", runtimeBean.getUptime());
+            systemMetrics.put("uptime_hours", runtimeBean.getUptime() / (1000.0 * 60 * 60));
+            
+            // Java information
+            systemMetrics.put("java_version", System.getProperty("java.version"));
+            systemMetrics.put("java_vendor", System.getProperty("java.vendor"));
+            systemMetrics.put("java_home", System.getProperty("java.home"));
+            
+        } catch (Exception e) {
+            systemMetrics.put("error", e.getMessage());
+        }
+        
+        return systemMetrics;
+    }
+    
+    /**
+     * Collect JVM-specific metrics
+     */
+    private Map<String, Object> collectJVMMetrics() {
+        Map<String, Object> jvmMetrics = new HashMap<>();
+        
+        try {
+            Runtime runtime = Runtime.getRuntime();
+            
+            // Memory information
+            jvmMetrics.put("memory_total", runtime.maxMemory());
+            jvmMetrics.put("memory_allocated", runtime.totalMemory());
+            jvmMetrics.put("memory_free", runtime.freeMemory());
+            jvmMetrics.put("memory_used", runtime.totalMemory() - runtime.freeMemory());
+            jvmMetrics.put("memory_usage_percent", 
+                ((double)(runtime.totalMemory() - runtime.freeMemory()) / runtime.maxMemory()) * 100.0);
+            
+            // JVM runtime information
+            jvmMetrics.put("start_time", runtimeBean.getStartTime());
+            jvmMetrics.put("pid", getPID());
+            jvmMetrics.put("jvm_name", runtimeBean.getVmName());
+            jvmMetrics.put("jvm_version", runtimeBean.getVmVersion());
+            jvmMetrics.put("jvm_vendor", runtimeBean.getVmVendor());
+            
+            // Garbage collection metrics
+            Map<String, Object> gcMetrics = new HashMap<>();
+            for (GarbageCollectorMXBean gcBean : gcBeans) {
+                Map<String, Object> gcInfo = new HashMap<>();
+                gcInfo.put("collection_count", gcBean.getCollectionCount());
+                gcInfo.put("collection_time_ms", gcBean.getCollectionTime());
+                gcMetrics.put(gcBean.getName(), gcInfo);
+            }
+            jvmMetrics.put("garbage_collection", gcMetrics);
+            
+        } catch (Exception e) {
+            jvmMetrics.put("error", e.getMessage());
+        }
+        
+        return jvmMetrics;
+    }
+    
+    /**
+     * Collect detailed memory metrics
+     */
+    private Map<String, Object> collectMemoryMetrics() {
+        Map<String, Object> memoryMetrics = new HashMap<>();
+        
+        try {
+            // Heap memory
+            MemoryUsage heapMemory = memoryBean.getHeapMemoryUsage();
+            Map<String, Object> heapInfo = new HashMap<>();
+            heapInfo.put("init", heapMemory.getInit());
+            heapInfo.put("used", heapMemory.getUsed());
+            heapInfo.put("committed", heapMemory.getCommitted());
+            heapInfo.put("max", heapMemory.getMax());
+            heapInfo.put("usage_percent", (double)heapMemory.getUsed() / heapMemory.getMax() * 100.0);
+            memoryMetrics.put("heap", heapInfo);
+            
+            // Non-heap memory
+            MemoryUsage nonHeapMemory = memoryBean.getNonHeapMemoryUsage();
+            Map<String, Object> nonHeapInfo = new HashMap<>();
+            nonHeapInfo.put("init", nonHeapMemory.getInit());
+            nonHeapInfo.put("used", nonHeapMemory.getUsed());
+            nonHeapInfo.put("committed", nonHeapMemory.getCommitted());
+            nonHeapInfo.put("max", nonHeapMemory.getMax());
+            memoryMetrics.put("non_heap", nonHeapInfo);
+            
+            // Memory pools
+            Map<String, Object> poolsInfo = new HashMap<>();
+            for (MemoryPoolMXBean poolBean : ManagementFactory.getMemoryPoolMXBeans()) {
+                MemoryUsage usage = poolBean.getUsage();
+                if (usage != null) {
+                    Map<String, Object> poolInfo = new HashMap<>();
+                    poolInfo.put("used", usage.getUsed());
+                    poolInfo.put("committed", usage.getCommitted());
+                    poolInfo.put("max", usage.getMax());
+                    poolsInfo.put(poolBean.getName(), poolInfo);
+                }
+            }
+            memoryMetrics.put("pools", poolsInfo);
+            
+        } catch (Exception e) {
+            memoryMetrics.put("error", e.getMessage());
+        }
+        
+        return memoryMetrics;
+    }
+    
+    /**
+     * Collect CPU metrics
+     */
+    private Map<String, Object> collectCPUMetrics() {
+        Map<String, Object> cpuMetrics = new HashMap<>();
+        
+        try {
+            cpuMetrics.put("available_processors", osBean.getAvailableProcessors());
+            cpuMetrics.put("system_load_average", osBean.getSystemLoadAverage());
+            
+            // Try to get CPU usage if available
+            if (osBean instanceof com.sun.management.OperatingSystemMXBean) {
+                com.sun.management.OperatingSystemMXBean sunOsBean = 
+                    (com.sun.management.OperatingSystemMXBean) osBean;
+                
+                cpuMetrics.put("process_cpu_load", sunOsBean.getProcessCpuLoad() * 100.0);
+                cpuMetrics.put("system_cpu_load", sunOsBean.getSystemCpuLoad() * 100.0);
+                cpuMetrics.put("process_cpu_time", sunOsBean.getProcessCpuTime());
+            }
+            
+            // Load averages from /proc/loadavg if available
+            try {
+                File loadAvgFile = new File("/proc/loadavg");
+                if (loadAvgFile.exists()) {
+                    String loadAvgContent = new String(Files.readAllBytes(loadAvgFile.toPath()));
+                    String[] parts = loadAvgContent.split("\\s+");
+                    if (parts.length >= 3) {
+                        cpuMetrics.put("load_1min", Double.parseDouble(parts[0]));
+                        cpuMetrics.put("load_5min", Double.parseDouble(parts[1]));
+                        cpuMetrics.put("load_15min", Double.parseDouble(parts[2]));
+                    }
+                }
+            } catch (Exception e) {
+                cpuMetrics.put("load_avg_error", e.getMessage());
+            }
+            
+        } catch (Exception e) {
+            cpuMetrics.put("error", e.getMessage());
+        }
+        
+        return cpuMetrics;
+    }
+    
+    /**
+     * Collect disk metrics
+     */
+    private Map<String, Object> collectDiskMetrics() {
+        Map<String, Object> diskMetrics = new HashMap<>();
+        
+        try {
+            // File system information
+            File[] roots = File.listRoots();
+            Map<String, Object> filesystems = new HashMap<>();
+            
+            long totalSpace = 0;
+            long freeSpace = 0;
+            long usableSpace = 0;
+            
+            for (File root : roots) {
+                Map<String, Object> fsInfo = new HashMap<>();
+                long total = root.getTotalSpace();
+                long free = root.getFreeSpace();
+                long usable = root.getUsableSpace();
+                
+                fsInfo.put("total_bytes", total);
+                fsInfo.put("free_bytes", free);
+                fsInfo.put("usable_bytes", usable);
+                fsInfo.put("used_bytes", total - free);
+                fsInfo.put("usage_percent", total > 0 ? ((double)(total - free) / total * 100.0) : 0);
+                
+                filesystems.put(root.getAbsolutePath(), fsInfo);
+                
+                totalSpace += total;
+                freeSpace += free;
+                usableSpace += usable;
+            }
+            
+            diskMetrics.put("filesystems", filesystems);
+            diskMetrics.put("total_space_bytes", totalSpace);
+            diskMetrics.put("free_space_bytes", freeSpace);
+            diskMetrics.put("usable_space_bytes", usableSpace);
+            diskMetrics.put("used_space_bytes", totalSpace - freeSpace);
+            diskMetrics.put("overall_usage_percent", 
+                totalSpace > 0 ? ((double)(totalSpace - freeSpace) / totalSpace * 100.0) : 0);
+            
+        } catch (Exception e) {
+            diskMetrics.put("error", e.getMessage());
+        }
+        
+        return diskMetrics;
+    }
+    
+    /**
+     * Collect basic network metrics
+     */
+    private Map<String, Object> collectNetworkMetrics() {
+        Map<String, Object> networkMetrics = new HashMap<>();
+        
+        try {
+            // Basic network information
+            networkMetrics.put("hostname", java.net.InetAddress.getLocalHost().getHostName());
+            networkMetrics.put("host_address", java.net.InetAddress.getLocalHost().getHostAddress());
+            
+            // Network interfaces
+            Map<String, Object> interfaces = new HashMap<>();
+            java.util.Enumeration<java.net.NetworkInterface> nets = 
+                java.net.NetworkInterface.getNetworkInterfaces();
+            
+            while (nets.hasMoreElements()) {
+                java.net.NetworkInterface netint = nets.nextElement();
+                if (!netint.isLoopback() && netint.isUp()) {
+                    Map<String, Object> interfaceInfo = new HashMap<>();
+                    interfaceInfo.put("display_name", netint.getDisplayName());
+                    interfaceInfo.put("mtu", netint.getMTU());
+                    interfaceInfo.put("up", netint.isUp());
+                    interfaceInfo.put("loopback", netint.isLoopback());
+                    
+                    interfaces.put(netint.getName(), interfaceInfo);
+                }
+            }
+            networkMetrics.put("interfaces", interfaces);
+            
+        } catch (Exception e) {
+            networkMetrics.put("error", e.getMessage());
+        }
+        
+        return networkMetrics;
+    }
+    
+    /**
+     * Collect performance metrics
+     */
+    private Map<String, Object> collectPerformanceMetrics() {
+        Map<String, Object> perfMetrics = new HashMap<>();
+        
+        try {
+            // Thread information
+            ThreadMXBean threadBean = ManagementFactory.getThreadMXBean();
+            perfMetrics.put("thread_count", threadBean.getThreadCount());
+            perfMetrics.put("daemon_thread_count", threadBean.getDaemonThreadCount());
+            perfMetrics.put("peak_thread_count", threadBean.getPeakThreadCount());
+            perfMetrics.put("total_started_thread_count", threadBean.getTotalStartedThreadCount());
+            
+            // Class loading
+            ClassLoadingMXBean classBean = ManagementFactory.getClassLoadingMXBean();
+            perfMetrics.put("loaded_class_count", classBean.getLoadedClassCount());
+            perfMetrics.put("total_loaded_class_count", classBean.getTotalLoadedClassCount());
+            perfMetrics.put("unloaded_class_count", classBean.getUnloadedClassCount());
+            
+            // Compilation
+            CompilationMXBean compilationBean = ManagementFactory.getCompilationMXBean();
+            if (compilationBean != null) {
+                perfMetrics.put("compilation_time_ms", compilationBean.getTotalCompilationTime());
+            }
+            
+            // Collection timing
+            perfMetrics.put("collection_time_ms", System.currentTimeMillis() - lastMetricsCollection);
+            perfMetrics.put("collection_count", metricsCollectionCount);
+            
+        } catch (Exception e) {
+            perfMetrics.put("error", e.getMessage());
+        }
+        
+        return perfMetrics;
+    }
+    
+    /**
+     * Get process ID
+     */
+    private String getPID() {
+        try {
+            String jvmName = runtimeBean.getName();
+            return jvmName.split("@")[0];
+        } catch (Exception e) {
+            return "unknown";
+        }
+    }
+    
+    /**
+     * Generate JSON payload for metrics data
+     */
+    private String generateMetricsPayload(Map<String, Object> metrics, long collectionTime) {
+        try {
+            StringBuilder payload = new StringBuilder();
+            payload.append("{");
+            payload.append("\"agent_uuid\":\"").append(agentUuid).append("\",");
+            payload.append("\"timestamp\":").append(System.currentTimeMillis()).append(",");
+            payload.append("\"metric_type\":\"node_metrics\",");
+            payload.append("\"collection_time_ms\":").append(collectionTime).append(",");
+            payload.append("\"metrics\":");
+            
+            // Convert metrics to JSON
+            payload.append(mapToJson(metrics));
+            
+            payload.append("}");
+            
+            return payload.toString();
+            
+        } catch (Exception e) {
+            System.err.println("Error generating metrics payload: " + e.getMessage());
+            return "{\"agent_uuid\":\"" + agentUuid + "\",\"error\":\"" + e.getMessage() + "\"}";
+        }
+    }
+    
+    /**
+     * Simple JSON converter for metrics map
+     */
+    private String mapToJson(Object obj) {
+        if (obj == null) return "null";
+        
+        if (obj instanceof String) {
+            return "\"" + escapeJson((String) obj) + "\"";
+        }
+        
+        if (obj instanceof Number || obj instanceof Boolean) {
+            return obj.toString();
+        }
+        
+        if (obj instanceof Map) {
+            Map<?, ?> map = (Map<?, ?>) obj;
+            StringBuilder json = new StringBuilder("{");
+            boolean first = true;
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (!first) json.append(",");
+                json.append("\"").append(entry.getKey()).append("\":");
+                json.append(mapToJson(entry.getValue()));
+                first = false;
+            }
+            json.append("}");
+            return json.toString();
+        }
+        
+        if (obj instanceof List) {
+            List<?> list = (List<?>) obj;
+            StringBuilder json = new StringBuilder("[");
+            boolean first = true;
+            for (Object item : list) {
+                if (!first) json.append(",");
+                json.append(mapToJson(item));
+                first = false;
+            }
+            json.append("]");
+            return json.toString();
+        }
+        
+        return "\"" + escapeJson(obj.toString()) + "\"";
+    }
+    
+    /**
+     * Escape JSON string
+     */
+    private String escapeJson(String input) {
+        if (input == null) return "";
+        return input.replace("\\", "\\\\")
+                   .replace("\"", "\\\"")
+                   .replace("\n", "\\n")
+                   .replace("\r", "\\r")
+                   .replace("\t", "\\t");
+    }
+    
+    /**
+     * Handle send failure
+     */
+    private void handleSendFailure() {
+        System.err.println("NodeMetricsScraper: Failed to send metrics, will retry next cycle");
+    }
+    
+    /**
+     * Handle scraping error
+     */
+    private void handleScrapingError(Exception e) {
+        System.err.println("NodeMetricsScraper: Scraping error: " + e.getMessage());
+    }
+    
+    /**
+     * Check if service is running
+     */
+    public boolean isRunning() {
+        return isRunning;
+    }
+    
+    /**
+     * Get service status information
+     */
+    public String getStatus() {
+        if (!isRunning) return "STOPPED";
+        
+        long timeSinceLastCollection = System.currentTimeMillis() - lastMetricsCollection;
+        return "RUNNING (last collection: " + (timeSinceLastCollection / 1000) + "s ago)";
+    }
+    
+    /**
+     * Update configuration from properties
+     */
+    public void updateConfiguration(long newIntervalMs) {
+        if (newIntervalMs != scrapingIntervalMs && newIntervalMs > 0) {
+            System.out.println("NodeMetricsScraper: Updating scraping interval from " + 
+                (scrapingIntervalMs/60000) + " to " + (newIntervalMs/60000) + " minutes");
+            
+            this.scrapingIntervalMs = newIntervalMs;
+            
+            // Restart with new interval if running
+            if (isRunning) {
+                stop();
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                start();
+            }
+        }
+    }
+}

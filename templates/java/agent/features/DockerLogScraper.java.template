@@ -1,0 +1,554 @@
+package com.thb.devops.features;
+
+import com.thb.devops.THBDevOpsAgent;
+import java.io.*;
+import java.util.concurrent.*;
+import java.util.*;
+import java.text.SimpleDateFormat;
+import java.util.regex.Pattern;
+import java.util.regex.Matcher;
+
+/**
+ * DockerLogScraper - Feature class for collecting Docker container logs
+ * Uses THBDevOpsAgent static network connector for all communications
+ * Collects logs from Docker containers using docker logs command
+ */
+public class DockerLogScraper {
+    private static final long DEFAULT_SCRAPING_INTERVAL_MS = 420000; // 7 minutes default
+    private volatile boolean isRunning = false;
+    private ScheduledExecutorService scheduler;
+    private String agentUuid;
+    private String serverUrl;
+    private long scrapingIntervalMs;
+    
+    // Docker tracking
+    private final Map<String, String> containerLastLogTime = new ConcurrentHashMap<>();
+    private final List<String> logBuffer = new ArrayList<>();
+    private final Object bufferLock = new Object();
+    
+    // Configuration
+    private boolean dockerAvailable = false;
+    private final Pattern containerIdPattern = Pattern.compile("^[a-f0-9]{12}$");
+    
+    public DockerLogScraper() {
+        // Load configuration from system properties
+        this.agentUuid = System.getProperty("agent.uuid", "unknown");
+        this.serverUrl = System.getProperty("server.url", "http://localhost:3000");
+        this.scrapingIntervalMs = Long.parseLong(
+            System.getProperty("feature.scrape_dockerlogs.interval.ms", 
+                              String.valueOf(DEFAULT_SCRAPING_INTERVAL_MS))
+        );
+        
+        // Check Docker availability
+        checkDockerAvailability();
+        
+        System.out.println("DockerLogScraper initialized:");
+        System.out.println("   Agent UUID: " + agentUuid);
+        System.out.println("   Server URL: " + serverUrl);
+        System.out.println("   Scraping interval: " + (scrapingIntervalMs / 60000) + " minutes");
+        System.out.println("   Docker available: " + dockerAvailable);
+        System.out.println("   Network connector: THBDevOpsAgent.sendAuthenticatedRequest");
+    }
+    
+    /**
+     * Start the Docker log scraping service
+     */
+    public void start() {
+        if (isRunning) {
+            System.out.println("DockerLogScraper is already running");
+            return;
+        }
+        
+        if (!dockerAvailable) {
+            System.err.println("Docker is not available, DockerLogScraper cannot start");
+            return;
+        }
+        
+        System.out.println("Starting DockerLogScraper...");
+        
+        scheduler = Executors.newScheduledThreadPool(2);
+        isRunning = true;
+        
+        // Schedule Docker log scraping task
+        scheduler.scheduleAtFixedRate(new Runnable() {
+            @Override
+            public void run() {
+                if (isRunning) {
+                    scrapeDockerLogs();
+                }
+            }
+        }, 45000, scrapingIntervalMs, TimeUnit.MILLISECONDS); // 45 second initial delay
+        
+        // Schedule buffer flush task
+        scheduler.scheduleAtFixedRate(new Runnable() {
+            @Override
+            public void run() {
+                if (isRunning) {
+                    flushLogBuffer();
+                }
+            }
+        }, 90000, 120000, TimeUnit.MILLISECONDS); // Every 2 minutes
+        
+        System.out.println("DockerLogScraper started successfully");
+    }
+    
+    /**
+     * Stop the Docker log scraping service
+     */
+    public void stop() {
+        isRunning = false;
+        
+        if (scheduler != null && !scheduler.isShutdown()) {
+            // Flush any remaining logs before stopping
+            flushLogBuffer();
+            
+            scheduler.shutdown();
+            try {
+                if (!scheduler.awaitTermination(15, TimeUnit.SECONDS)) {
+                    scheduler.shutdownNow();
+                }
+                System.out.println("DockerLogScraper stopped");
+            } catch (InterruptedException e) {
+                scheduler.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+    
+    /**
+     * Check if Docker is available on the system
+     */
+    private void checkDockerAvailability() {
+        try {
+            Process process = Runtime.getRuntime().exec("docker --version");
+            int exitCode = process.waitFor();
+            
+            if (exitCode == 0) {
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(process.getInputStream()))) {
+                    String version = reader.readLine();
+                    System.out.println("Docker detected: " + version);
+                    dockerAvailable = true;
+                }
+            } else {
+                System.out.println("Docker command failed with exit code: " + exitCode);
+                dockerAvailable = false;
+            }
+            
+        } catch (Exception e) {
+            System.out.println("Docker not available: " + e.getMessage());
+            dockerAvailable = false;
+        }
+    }
+    
+    /**
+     * Scrape logs from Docker containers
+     */
+    private void scrapeDockerLogs() {
+        try {
+            System.out.println("Scraping Docker logs...");
+            
+            // Get list of running containers
+            List<DockerContainer> containers = getRunningContainers();
+            
+            if (containers.isEmpty()) {
+                System.out.println("No running Docker containers found");
+                return;
+            }
+            
+            System.out.println("Found " + containers.size() + " running containers");
+            
+            // Collect logs from each container
+            List<String> newLogs = new ArrayList<>();
+            
+            for (DockerContainer container : containers) {
+                try {
+                    List<String> containerLogs = collectContainerLogs(container);
+                    newLogs.addAll(containerLogs);
+                } catch (Exception e) {
+                    System.err.println("Error collecting logs from container " + 
+                        container.getName() + ": " + e.getMessage());
+                }
+            }
+            
+            if (!newLogs.isEmpty()) {
+                // Add to buffer
+                synchronized (bufferLock) {
+                    logBuffer.addAll(newLogs);
+                }
+                
+                System.out.println("Collected " + newLogs.size() + " new Docker log entries");
+                
+                // If buffer is getting full, flush immediately
+                if (logBuffer.size() > 150) {
+                    flushLogBuffer();
+                }
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error scraping Docker logs: " + e.getMessage());
+            handleScrapingError(e);
+        }
+    }
+    
+    /**
+     * Get list of running Docker containers
+     */
+    private List<DockerContainer> getRunningContainers() {
+        List<DockerContainer> containers = new ArrayList<>();
+        
+        try {
+            // Use docker ps to get running containers
+            ProcessBuilder pb = new ProcessBuilder("docker", "ps", "--format", 
+                "{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}|{{.CreatedAt}}");
+            Process process = pb.start();
+            
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream()))) {
+                
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    String[] parts = line.split("\\|");
+                    if (parts.length >= 4) {
+                        DockerContainer container = new DockerContainer();
+                        container.setId(parts[0].trim());
+                        container.setName(parts[1].trim());
+                        container.setImage(parts[2].trim());
+                        container.setStatus(parts[3].trim());
+                        container.setCreatedAt(parts.length > 4 ? parts[4].trim() : "unknown");
+                        
+                        containers.add(container);
+                    }
+                }
+            }
+            
+            int exitCode = process.waitFor();
+            if (exitCode != 0) {
+                System.err.println("docker ps command failed with exit code: " + exitCode);
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error getting running containers: " + e.getMessage());
+        }
+        
+        return containers;
+    }
+    
+    /**
+     * Collect logs from a specific Docker container
+     */
+    private List<String> collectContainerLogs(DockerContainer container) {
+        List<String> logs = new ArrayList<>();
+        
+        try {
+            // Get last log time for this container
+            String since = containerLastLogTime.get(container.getId());
+            String currentTime = getCurrentDockerTimestamp();
+            
+            // Build docker logs command
+            List<String> command = new ArrayList<>();
+            command.add("docker");
+            command.add("logs");
+            command.add("--timestamps");
+            command.add("--tail");
+            command.add("50"); // Limit to last 50 lines
+            
+            if (since != null) {
+                command.add("--since");
+                command.add(since);
+            } else {
+                command.add("--since");
+                command.add("5m"); // Default to last 5 minutes
+            }
+            
+            command.add(container.getId());
+            
+            ProcessBuilder pb = new ProcessBuilder(command);
+            Process process = pb.start();
+            
+            // Read stdout (regular logs)
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream()))) {
+                
+                String line;
+                int lineCount = 0;
+                while ((line = reader.readLine()) != null && lineCount < 100) {
+                    if (!line.trim().isEmpty()) {
+                        logs.add(formatDockerLogEntry(container, line, "stdout"));
+                        lineCount++;
+                    }
+                }
+            }
+            
+            // Read stderr (error logs)
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getErrorStream()))) {
+                
+                String line;
+                int lineCount = 0;
+                while ((line = reader.readLine()) != null && lineCount < 50) {
+                    if (!line.trim().isEmpty()) {
+                        logs.add(formatDockerLogEntry(container, line, "stderr"));
+                        lineCount++;
+                    }
+                }
+            }
+            
+            int exitCode = process.waitFor();
+            if (exitCode == 0) {
+                // Update last log time for this container
+                containerLastLogTime.put(container.getId(), currentTime);
+            } else {
+                System.err.println("docker logs command for " + container.getName() + 
+                    " failed with exit code: " + exitCode);
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error collecting logs from container " + 
+                container.getName() + ": " + e.getMessage());
+        }
+        
+        return logs;
+    }
+    
+    /**
+     * Format Docker log entry with container information
+     */
+    private String formatDockerLogEntry(DockerContainer container, String logLine, String stream) {
+        SimpleDateFormat dateFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
+        StringBuilder formatted = new StringBuilder();
+        
+        formatted.append(dateFormat.format(new Date()));
+        formatted.append(" [DOCKER]");
+        formatted.append(" [").append(container.getName()).append("]");
+        formatted.append(" [").append(stream).append("]");
+        formatted.append(" ").append(logLine);
+        
+        return formatted.toString();
+    }
+    
+    /**
+     * Get current timestamp in Docker format
+     */
+    private String getCurrentDockerTimestamp() {
+        // Docker uses RFC3339 format
+        SimpleDateFormat dockerFormat = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'");
+        dockerFormat.setTimeZone(TimeZone.getTimeZone("UTC"));
+        return dockerFormat.format(new Date());
+    }
+    
+    /**
+     * Flush log buffer and send to server using THBDevOpsAgent network connector
+     */
+    private void flushLogBuffer() {
+        List<String> logsToSend;
+        
+        synchronized (bufferLock) {
+            if (logBuffer.isEmpty()) {
+                return;
+            }
+            
+            logsToSend = new ArrayList<>(logBuffer);
+            logBuffer.clear();
+        }
+        
+        try {
+            System.out.println("Flushing " + logsToSend.size() + " Docker log entries...");
+            
+            String payload = generateDockerLogPayload(logsToSend);
+            String logsEndpoint = serverUrl + "/api/logs/" + agentUuid;
+            
+            // Use static method from THBDevOpsAgent
+            boolean success = THBDevOpsAgent.sendAuthenticatedRequest(logsEndpoint, payload);
+            
+            if (success) {
+                System.out.println("Docker logs sent successfully");
+            } else {
+                System.err.println("Failed to send Docker logs");
+                handleSendFailure(logsToSend);
+            }
+            
+        } catch (Exception e) {
+            System.err.println("Error flushing Docker log buffer: " + e.getMessage());
+            handleSendFailure(logsToSend);
+        }
+    }
+    
+    /**
+     * Generate JSON payload for Docker log data
+     */
+    private String generateDockerLogPayload(List<String> logs) {
+        try {
+            StringBuilder payload = new StringBuilder();
+            payload.append("{");
+            payload.append("\"agent_uuid\":\"").append(agentUuid).append("\",");
+            payload.append("\"timestamp\":").append(System.currentTimeMillis()).append(",");
+            payload.append("\"log_type\":\"docker_logs\",");
+            payload.append("\"source\":\"DockerLogScraper\",");
+            payload.append("\"count\":").append(logs.size()).append(",");
+            payload.append("\"containers_tracked\":").append(containerLastLogTime.size()).append(",");
+            payload.append("\"logs\":[");
+            
+            for (int i = 0; i < logs.size(); i++) {
+                if (i > 0) payload.append(",");
+                payload.append("{");
+                payload.append("\"entry\":\"").append(escapeJson(logs.get(i))).append("\",");
+                payload.append("\"index\":").append(i);
+                payload.append("}");
+            }
+            
+            payload.append("]}");
+            
+            return payload.toString();
+            
+        } catch (Exception e) {
+            System.err.println("Error generating Docker log payload: " + e.getMessage());
+            return "{\"agent_uuid\":\"" + agentUuid + "\",\"error\":\"" + e.getMessage() + "\"}";
+        }
+    }
+    
+    /**
+     * Escape JSON string
+     */
+    private String escapeJson(String input) {
+        if (input == null) return "";
+        return input.replace("\\", "\\\\")
+                   .replace("\"", "\\\"")
+                   .replace("\n", "\\n")
+                   .replace("\r", "\\r")
+                   .replace("\t", "\\t")
+                   .replace("\b", "\\b")
+                   .replace("\f", "\\f");
+    }
+    
+    /**
+     * Handle send failure
+     */
+    private void handleSendFailure(List<String> failedLogs) {
+        System.err.println("DockerLogScraper: Failed to send " + failedLogs.size() + " log entries");
+        
+        // Could implement:
+        // 1. Retry logic with exponential backoff
+        // 2. Local file backup
+        // 3. Alternative endpoints
+        // 4. Dead letter queue
+    }
+    
+    /**
+     * Handle scraping error
+     */
+    private void handleScrapingError(Exception e) {
+        System.err.println("DockerLogScraper: Scraping error: " + e.getMessage());
+        
+        // Check if Docker is still available
+        if (e.getMessage().contains("docker") || e.getMessage().contains("Docker")) {
+            System.out.println("Rechecking Docker availability...");
+            checkDockerAvailability();
+            
+            if (!dockerAvailable && isRunning) {
+                System.err.println("Docker is no longer available, stopping DockerLogScraper");
+                stop();
+            }
+        }
+    }
+    
+    /**
+     * Check if service is running
+     */
+    public boolean isRunning() {
+        return isRunning && dockerAvailable;
+    }
+    
+    /**
+     * Get service status information
+     */
+    public String getStatus() {
+        if (!dockerAvailable) return "STOPPED (Docker not available)";
+        if (!isRunning) return "STOPPED";
+        
+        synchronized (bufferLock) {
+            return "RUNNING (tracking " + containerLastLogTime.size() + 
+                   " containers, buffered: " + logBuffer.size() + " entries)";
+        }
+    }
+    
+    /**
+     * Get Docker service statistics
+     */
+    public Map<String, Object> getStatistics() {
+        Map<String, Object> stats = new HashMap<>();
+        stats.put("running", isRunning());
+        stats.put("docker_available", dockerAvailable);
+        stats.put("scraping_interval_minutes", scrapingIntervalMs / 60000);
+        stats.put("containers_tracked", containerLastLogTime.size());
+        
+        synchronized (bufferLock) {
+            stats.put("buffered_entries", logBuffer.size());
+        }
+        
+        // Get current container count
+        try {
+            List<DockerContainer> containers = getRunningContainers();
+            stats.put("running_containers", containers.size());
+        } catch (Exception e) {
+            stats.put("running_containers", "error: " + e.getMessage());
+        }
+        
+        return stats;
+    }
+    
+    /**
+     * Update configuration from properties
+     */
+    public void updateConfiguration(long newIntervalMs) {
+        if (newIntervalMs != scrapingIntervalMs && newIntervalMs > 0) {
+            System.out.println("DockerLogScraper: Updating scraping interval from " + 
+                (scrapingIntervalMs/60000) + " to " + (newIntervalMs/60000) + " minutes");
+            
+            this.scrapingIntervalMs = newIntervalMs;
+            
+            // Restart with new interval if running
+            if (isRunning) {
+                stop();
+                try {
+                    Thread.sleep(2000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                start();
+            }
+        }
+    }
+    
+    /**
+     * Docker Container data class
+     */
+    public static class DockerContainer {
+        private String id;
+        private String name;
+        private String image;
+        private String status;
+        private String createdAt;
+        
+        // Getters and setters
+        public String getId() { return id; }
+        public void setId(String id) { this.id = id; }
+        
+        public String getName() { return name; }
+        public void setName(String name) { this.name = name; }
+        
+        public String getImage() { return image; }
+        public void setImage(String image) { this.image = image; }
+        
+        public String getStatus() { return status; }
+        public void setStatus(String status) { this.status = status; }
+        
+        public String getCreatedAt() { return createdAt; }
+        public void setCreatedAt(String createdAt) { this.createdAt = createdAt; }
+        
+        @Override
+        public String toString() {
+            return "DockerContainer{id='" + id + "', name='" + name + "', image='" + image + "'}";
+        }
+    }
+}
